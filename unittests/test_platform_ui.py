@@ -130,6 +130,7 @@ class TestPlatformUIHelpers(unittest.TestCase):
         window.alternate_accelerator = "Option"
         window.alternate_modifier = "Option"
         window.wrap_text_var = object()
+        window.column_mode_var = object()
         window.font_size_var = object()
         window.format_painter_menu_var = object()
         window.bold_menu_var = object()

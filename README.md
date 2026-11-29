@@ -54,6 +54,11 @@ shown alphabetically, so older config files continue to work without a
 migration.
 
 ## Searching notes
+Use **Edit → Find in Document** or **Ctrl+F** (**Command+F** on macOS) to
+search the current document, including unsaved edits and text inside ASCII
+boxes. Matches are highlighted; **F3 / Shift+F3** or **Next / Previous** cycle
+through them. The find window also offers a case-sensitive option.
+
 Use **Edit → Search All Notes** or press **Ctrl+Shift+F** (**Command+Shift+F**
 on macOS) to search for a
 case-insensitive substring across every saved note. Double-click a result to
@@ -137,6 +142,54 @@ Use **File → Reload from Disk** or press **Ctrl+R** (**Command+R** on macOS)
 to discard unsaved changes to the current note and read its saved contents
 again. The same command is available by right-clicking a tab. SuperText asks
 for confirmation when the note has unsaved changes.
+
+## Document wrapping and column editing
+
+**View → Wrap Text** or **Alt+Z** (**Option+Z** on macOS) changes only the
+current note. The preference is saved per note in `rtfjournal.ini`, follows
+renames and moves, and is shared by tabs showing that note. Unwrapped notes
+have a horizontal scrollbar.
+
+**Alt-drag** (**Option-drag** on macOS) selects a rectangle. Drag vertically
+without changing the column to create multiple cursors, then type on all
+selected lines at once. Short lines are padded when inserting past their ends.
+Typing, Backspace, Delete, copy, cut, paste, and undo work with the block.
+**Escape** or a normal click returns to ordinary selection. **View → Column
+Editing** also enables rectangular selection with ordinary dragging. For
+predictable columns across long lines, turn wrapping off first.
+
+## ASCII text boxes
+
+Choose **Insert → ASCII Text Box...**, enter text, dimensions, and a left or
+right position, then choose **Insert**. Click inside the ASCII border to edit
+its text directly; its content wraps and scrolls within the chosen height.
+Press **Escape** to return focus to the document. The box stays anchored to
+its paragraph while page text flows beside it and resumes the full width
+below it. Boxes, their text, and their dimensions survive saving and reopening
+and participate in both document and notebook search.
+
+## Attachments and portable filenames
+
+Double-click an attachment to open it in its associated application. While
+the note remains open, external saves are imported about once a second and
+mark that note as modified, even in an inactive tab. Save the note normally
+to persist the updated attachment. Saving or closing a tab also checks for
+external updates immediately.
+
+Attachments of at least **1 MiB** are stored as content-addressed binary files
+under `<note>/.attachments/`, with a small reference in the RTF. This keeps
+opening notes independent of attachment size. Older inline attachments are
+read lazily and migrate on the next save; smaller attachments remain inline.
+Keep the companion note folder with the RTF when copying or backing up notes.
+Node duplication, moving, renaming, archiving, and restoring include this
+folder. Rich clipboard copies include the actual payload for portability.
+Unused companion blobs are retained to avoid invalidating other open copies
+or older backups of an RTF.
+
+New node names and exported attachment filenames encode special characters
+with UTF-8 percent encoding and a `~st~` prefix, including Windows reserved
+names and path separators. The tree, tabs, and attachment labels show the
+readable original names. Existing ordinary filenames remain compatible.
 
 ## What is required to run this?
 You can run this as long as you have Python 3 with Tk and Pillow. Pillow is used because it makes it very easy to convert images to the TK format, grab the clipboard, and ensure that the images in the document are

@@ -41,6 +41,10 @@ from src.uicomponents import ScrollableText, ScrollableTreeView
 # RTF parsing
 from src.RTFParser import RTFParseError, RTFParser
 from src.search_index import NoteSearchIndex
+from src.attachments import Attachment, atomic_write, allow_current_user, BLOB_NAME
+from src.column_edit import ColumnEditor
+from src.document_find import DocumentFind
+from src.ascii_boxes import AsciiBoxes
 from src.archive_store import (
     ArchiveConflictError,
     ArchiveError,
@@ -158,7 +162,7 @@ class OpenDocument:
 
 # this is the meat of the program, that joins together the uicomponents, RTF parser, and INI config into one functional UI and software
 class RTFWindow:
-    ACTION_QUEUE_POLL_MS = 10
+    ACTION_QUEUE_POLL_MS = 50
     TREE_SINGLE_CLICK_DELAY_MS = 400
     FORMAT_TAG_PREFIX = "rtf_style_"
     ALIGNMENT_TAG_PREFIX = "rtf_alignment_"
@@ -200,6 +204,12 @@ class RTFWindow:
         config_dict.read(self.configFile, encoding='utf-8')
         self.config_dict = config_dict
         self.note_order = self.loadNoteOrdering()
+        try:
+            wrapping = json.loads(config_dict.get('document_wrapping', 'documents', fallback='{}'))
+            self.wrap_preferences = {key: value for key, value in wrapping.items()
+                                     if isinstance(key, str) and isinstance(value, bool)}
+        except (ValueError, AttributeError):
+            self.wrap_preferences = {}
         
         # set up public variables to this class
         self.RTF_HEADER = config_dict['constants']['RTF_HEADER'] + ' ' # read in RTF header
@@ -212,6 +222,7 @@ class RTFWindow:
         self.embedded_files = {}
         self.horizontal_rules = {}
         self.attachment_tempdir = tempfile.TemporaryDirectory(prefix='supertext-attachments-')
+        allow_current_user(self.attachment_tempdir.name)
         self.image_resize_state = None
         self.current_text_cursor = self.TEXT_CURSOR
 
@@ -237,6 +248,8 @@ class RTFWindow:
         # track if a UI popup is open or not to prevent spawning multiple windows
         self.UI_popup = None
         self.search_popup = None
+        self.document_find = None
+        self._attachment_after_id = None
         self.search_generation = 0
         self.search_results = {}
         self.archive_popup = None
@@ -266,16 +279,25 @@ class RTFWindow:
     def createTkinterWindow(self):
         self.window = tk.Tk()
         self.window.title('SuperText \u2014 Node-Based Text Editor')
-        self.window.geometry('1200x650') # starting window size, I thought this size was pretty good
+        width = min(1200, self.window.winfo_screenwidth() - 40)
+        height = min(650, self.window.winfo_screenheight() - 140)
+        self.window.geometry(f'{width}x{height}')
         self.window.grid_columnconfigure(1, weight=1) # for responsive-resize
         self.window.grid_rowconfigure(0, weight=1) # for responsive-resize
         original_destroy = self.window.destroy
         def destroyWindow():
+            if self.document_find is not None and self.document_find.exists():
+                self.document_find.close()
             self.cancelPendingNodePreview()
             self.cancelScheduledToolbarStyleUpdate()
             self.cancelScheduledCenteredTextLayoutRefresh()
             self.cancelScheduledTableLayoutRefresh()
             self.cancelScheduledHorizontalRuleLayoutRefresh()
+            for after_id in (self._queue_after_id, self._attachment_after_id):
+                if after_id:
+                    self.window.after_cancel(after_id)
+            for document in self.open_documents_by_tab.values():
+                document.text.columns.destroy()
             self.attachment_tempdir.cleanup()
             original_destroy()
         self.window.destroy = destroyWindow
@@ -306,6 +328,7 @@ class RTFWindow:
         self.center_menu_var = tk.BooleanVar(value=False)
         self.format_painter_menu_var = tk.BooleanVar(value=False)
         self.wrap_text_var = tk.BooleanVar(value=True)
+        self.column_mode_var = tk.BooleanVar(value=False)
         self.createMenuBar()
         
         # window design goes here
@@ -429,6 +452,7 @@ class RTFWindow:
         # Tk event loop instead of a background thread.
         if self.start_worker:
             self._queue_after_id = self.window.after_idle(self.processActionQueueItem)
+        self._attachment_after_id = self.window.after(1000, self.pollOpenedAttachments)
         
         if self.start_mainloop:
             self.window.mainloop()
@@ -436,6 +460,7 @@ class RTFWindow:
     def bindTextEditor(self, editor):
         """Attach the document editing behavior to a tab's text widget."""
         self.bindContextMenu(editor, self.showTextContextMenu)
+        editor.bind(f'<{self.alternate_modifier}-z>', self.toggleTextWrapping)
         self.bindShortcut(editor, 'v', self.pasteFromClipboard)
         self.bindShortcut(editor, 'c', self.copyFromClipboard)
         self.bindShortcut(editor, 'x', self.cutTextSelection)
@@ -508,6 +533,9 @@ class RTFWindow:
         # opened.
         editor.configure(state='normal' if path else 'disabled')
         self.bindTextEditor(editor)
+        editor.columns = ColumnEditor(editor.widget)
+        editor.boxes = AsciiBoxes(editor.widget, lambda: editor.edit_modified(True))
+        editor.on_view_change = lambda: (editor.boxes.schedule(), editor.columns.schedule())
         tab_id = str(editor)
         document = OpenDocument(
             tab_id=tab_id,
@@ -515,6 +543,7 @@ class RTFWindow:
             path=path,
             relative_path=relative_path,
         )
+        document.wrap_text = self.wrap_preferences.get(self.normalizeNoteOrderPath(relative_path), True)
         editor.before_delete = (
             lambda start, finish, current_editor=editor:
             self.beforeDocumentTextDelete(current_editor, start, finish)
@@ -563,7 +592,7 @@ class RTFWindow:
 
     def documentTabTitle(self, document):
         if document.relative_path:
-            title = document.relative_path.replace(os.sep, ' \u203a ')
+            title = ' \u203a '.join(decode_filename(part) for part in document.relative_path.split(os.sep))
         elif document.path:
             title = os.path.splitext(os.path.basename(document.path))[0]
         else:
@@ -641,6 +670,10 @@ class RTFWindow:
             self.editor_tabs.select(document.tab_id)
         document.text.set_wrap(document.wrap_text)
         self.wrap_text_var.set(document.wrap_text)
+        self.column_mode_var.set(document.text.columns.mode)
+        document.text.boxes.schedule()
+        if self.document_find is not None and self.document_find.exists():
+            self.document_find.schedule()
         self.setToolbarStyleVars(self.typing_style)
         self.scheduleCenteredTextLayoutRefresh()
         self.scheduleTableLayoutRefresh()
@@ -650,10 +683,7 @@ class RTFWindow:
     def documentContentHash(self, data):
         return hashlib.sha256(data.encode('utf-8')).hexdigest()
 
-    def replaceDocumentContent(self, document, parsed_rtf, content_hash, dirty):
-        """Replace one tab from a shared node snapshot without selecting it."""
-        original_document = self.active_document
-        document.loading = True
+    def resetDocumentState(self, document):
         document.tkinter_imagelist = []
         document.embedded_images = {}
         document.embedded_files = {}
@@ -670,6 +700,12 @@ class RTFWindow:
         document.formatting_redo_stack.clear()
         document.current_text_cursor = self.TEXT_CURSOR
         document.image_resize_state = None
+
+    def replaceDocumentContent(self, document, parsed_rtf, content_hash, dirty):
+        """Replace one tab from a shared node snapshot without selecting it."""
+        original_document = self.active_document
+        document.loading = True
+        self.resetDocumentState(document)
         self.activateDocument(
             document,
             select_tab=False,
@@ -677,6 +713,7 @@ class RTFWindow:
         )
 
         try:
+            self.clearDocumentResources(document)
             self.text.delete('1.0', 'end')
             self.text.edit_reset()
             self.displayNestedRTFStructure(parsed_rtf)
@@ -757,6 +794,9 @@ class RTFWindow:
             return None
         document.dirty = modified and bool(document.path)
         self.updateDocumentTabTitle(document)
+        editor.boxes.schedule()
+        if self.document_find is not None and self.document_find.exists():
+            self.document_find.schedule()
         return None
 
     def markCurrentDocumentModified(self):
@@ -811,6 +851,7 @@ class RTFWindow:
         return 'break'
 
     def closeDocumentTab(self, tab_id, force=False, create_placeholder=True):
+        self.syncOpenedAttachments()
         document = self.open_documents_by_tab.get(tab_id)
         if document is None:
             return True
@@ -836,6 +877,7 @@ class RTFWindow:
             self.active_document = None
         try:
             self.editor_tabs.forget(tab_id)
+            document.text.columns.destroy()
             document.text.destroy()
         except tk.TclError:
             pass
@@ -1116,6 +1158,9 @@ class RTFWindow:
         redo_accelerator = f'{primary}+Shift+Z' if self.is_macos else f'{primary}+Y'
         edit_menu.add_command(label='Redo', accelerator=redo_accelerator, command=self.redoDocument)
         edit_menu.add_separator()
+        edit_menu.add_command(label='Find in Document...', accelerator=f'{primary}+F', command=self.showDocumentFind)
+        edit_menu.add_command(label='Find Next', accelerator='F3', command=lambda: self.findDocumentMatch(1))
+        edit_menu.add_command(label='Find Previous', accelerator='Shift+F3', command=lambda: self.findDocumentMatch(-1))
         edit_menu.add_command(
             label='Search All Notes...',
             accelerator=f'{primary}+Shift+F',
@@ -1131,6 +1176,8 @@ class RTFWindow:
             variable=self.wrap_text_var,
             command=self.applyTextWrappingFromMenu,
         )
+        view_menu.add_checkbutton(label='Column Editing', variable=self.column_mode_var,
+                                 command=self.toggleColumnEditing)
         menu_bar.add_cascade(label='View', menu=view_menu)
 
         node_menu = tk.Menu(menu_bar, tearoff=False)
@@ -1170,6 +1217,7 @@ class RTFWindow:
             command=self.showInsertSpecialCharacterDialog,
         )
         insert_menu.add_command(label='Table...', command=self.showInsertTableDialog)
+        insert_menu.add_command(label='ASCII Text Box...', command=self.showAsciiBoxDialog)
         insert_menu.add_command(
             label='Horizontal Line',
             command=self.insertHorizontalRule,
@@ -1257,6 +1305,9 @@ class RTFWindow:
         self.bindShortcut(self.window, 'r', self.reloadCurrentDocument)
         self.bindShortcut(self.window, 'w', self.closeCurrentTab)
         self.bindShortcut(self.window, 'f', self.showSearchDialog, shift=True)
+        self.bindShortcut(self.window, 'f', self.showDocumentFind)
+        self.window.bind('<F3>', lambda e: self.findDocumentMatch(1))
+        self.window.bind('<Shift-F3>', lambda e: self.findDocumentMatch(-1))
         if self.is_macos:
             self.bindShortcut(self.window, 'q', self.closeWindow)
         self.window.bind_all(
@@ -1313,7 +1364,18 @@ class RTFWindow:
         if document is None:
             return None
         document.wrap_text = bool(enabled)
+        for copy in self.open_documents_by_tab.values():
+            if document.path and self.normalizedDocumentPath(copy.path) == self.normalizedDocumentPath(document.path):
+                copy.wrap_text = document.wrap_text
+                copy.text.set_wrap(document.wrap_text)
         document.text.set_wrap(document.wrap_text)
+        if document.path:
+            section = 'document_wrapping'
+            if not self.config_dict.has_section(section):
+                self.config_dict.add_section(section)
+            self.wrap_preferences[self.normalizeNoteOrderPath(document.relative_path)] = document.wrap_text
+            self.config_dict.set(section, 'documents', json.dumps(self.wrap_preferences))
+            self.saveNoteOrdering()
         if document is self.active_document:
             self.wrap_text_var.set(document.wrap_text)
             self.scheduleCenteredTextLayoutRefresh()
@@ -1336,6 +1398,76 @@ class RTFWindow:
             not self.active_document.wrap_text,
         )
         return 'break' if event is not None else self.active_document.wrap_text
+
+    def toggleColumnEditing(self):
+        self.text.columns.mode = self.column_mode_var.get()
+        self.text.columns.clear()
+
+    def documentSearchTargets(self):
+        if self.active_document is None or not self.active_document.path:
+            return []
+        return [self.text.widget] + [box['editor'] for box in self.text.boxes.boxes.values()]
+
+    def showDocumentFind(self, event=None):
+        if self.document_find is None or not self.document_find.exists():
+            self.document_find = DocumentFind(self.window, self.documentSearchTargets)
+        self.document_find.popup.deiconify()
+        self.document_find.popup.lift()
+        self.document_find.entry.focus_set()
+        self.document_find.entry.selection_range(0, 'end')
+        return 'break'
+
+    def findDocumentMatch(self, direction):
+        if self.document_find is None or not self.document_find.exists():
+            return self.showDocumentFind()
+        return self.document_find.step(direction)
+
+    def showAsciiBoxDialog(self):
+        if not self.openFile:
+            return None
+        dialog = tk.Toplevel(self.window)
+        dialog.title('Insert ASCII Text Box')
+        dialog.transient(self.window)
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill='both', expand=True)
+        ttk.Label(body, text='Text (editable directly on the page):').grid(row=0, column=0, columnspan=2, sticky='w')
+        editor = tk.Text(body, width=40, height=6, wrap='word')
+        editor.grid(row=1, column=0, columnspan=2, pady=6)
+        width = tk.IntVar(value=24)
+        height = tk.IntVar(value=5)
+        side = tk.StringVar(value='left')
+        for row, label, variable, lower, upper in ((2, 'Width (characters)', width, 8, 80),
+                                                   (3, 'Height (lines)', height, 2, 30)):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky='w')
+            ttk.Spinbox(body, from_=lower, to=upper, textvariable=variable, width=8).grid(row=row, column=1, sticky='w')
+        ttk.Label(body, text='Text flows beside the box:').grid(row=4, column=0, sticky='w')
+        ttk.Combobox(body, textvariable=side, values=('left', 'right'), state='readonly', width=8).grid(row=4, column=1, sticky='w')
+        document = self.active_document
+        def insert():
+            if document.tab_id not in self.open_documents_by_tab:
+                dialog.destroy()
+                return
+            try:
+                document.text.boxes.create('insert', editor.get('1.0', 'end-1c'), width.get(), height.get(), side.get())
+            except (ValueError, tk.TclError):
+                messagebox.showerror('Invalid box dimensions', 'Enter numeric width and height.', parent=dialog)
+                return
+            document.text.edit_modified(True)
+            dialog.destroy()
+        ttk.Button(body, text='Insert', command=insert).grid(row=5, column=1, pady=(12, 0), sticky='e')
+        dialog.bind('<Escape>', lambda e: dialog.destroy())
+        editor.focus_set()
+
+    def clearDocumentResources(self, document):
+        """Release Tk windows, fonts and tags when reusing an editor tab."""
+        document.text.boxes.clear()
+        document.text.columns.clear()
+        for child in document.text.widget.winfo_children():
+            child.destroy()
+        for tag in document.text.tag_names():
+            if tag.startswith((self.FORMAT_TAG_PREFIX, self.HYPERLINK_TAG_PREFIX,
+                               self.TABLE_TAG_PREFIX, self.ALIGNMENT_TAG_PREFIX)):
+                document.text.tag_delete(tag)
 
     def showSearchDialog(self, event=None):
         if self.search_popup is not None:
@@ -1754,7 +1886,7 @@ class RTFWindow:
         accumulated = []
         for segment in segments:
             children = {
-                self.tree.item(child)['text']: child
+                self.nodeDiskName(child): child
                 for child in self.tree.get_children(parent)
             }
             if segment not in children:
@@ -1766,7 +1898,7 @@ class RTFWindow:
                 )
                 self.populateNodeTree(full_parent_path, parent)
                 children = {
-                    self.tree.item(child)['text']: child
+                    self.nodeDiskName(child): child
                     for child in self.tree.get_children(parent)
                 }
             if segment not in children:
@@ -2123,7 +2255,7 @@ class RTFWindow:
     def persistSiblingOrder(self, parent_node):
         parent_path = self.get_node_path(parent_node) if parent_node else ''
         names = [
-            self.tree.item(child)['text']
+            self.nodeDiskName(child)
             for child in self.tree.get_children(parent_node)
         ]
         return self.updateNoteOrdering(
@@ -4683,7 +4815,7 @@ class RTFWindow:
 
     def createEmbeddedFile(self, index, filename, data):
         """Insert a self-contained attachment widget into the text document."""
-        filename = os.path.basename(filename) or 'attachment.bin'
+        filename = filename.replace('\\', '/').rsplit('/', 1)[-1] or 'attachment.bin'
         label = tk.Label(
             self.text.widget,
             text=f'\U0001f4ce {filename}',
@@ -4695,11 +4827,9 @@ class RTFWindow:
         )
         self.text.window_create(index, window=label)
         embedded_name = str(label)
-        self.embedded_files[embedded_name] = {
-            'filename': filename,
-            'data': bytes(data),
-            'widget': label,
-        }
+        attachment = data if isinstance(data, Attachment) else Attachment(filename, data=bytes(data), owner=self.active_document)
+        attachment['widget'] = label
+        self.embedded_files[embedded_name] = attachment
         label.bind('<Double-1>', lambda _event, name=embedded_name: self.openEmbeddedFile(name))
         self.bindContextMenu(
             label,
@@ -4946,7 +5076,11 @@ class RTFWindow:
         return 'break'
 
     def showEmbeddedFileMenu(self, event, embedded_name):
+        previous = getattr(self, 'attachment_context_menu', None)
+        if previous is not None:
+            previous.destroy()
         menu = tk.Menu(self.window, tearoff=False)
+        self.attachment_context_menu = menu
         menu.add_command(label='Copy attachment', command=lambda: self.copyEmbeddedFile(embedded_name))
         menu.add_command(label='Open attachment', command=lambda: self.openEmbeddedFile(embedded_name))
         menu.add_separator()
@@ -4954,7 +5088,10 @@ class RTFWindow:
             label='Calculate SHA-1 hash',
             command=lambda: self.calculateEmbeddedFileSha1(embedded_name),
         )
-        menu.tk_popup(event.x_root, event.y_root)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
         return 'break'
 
     def calculateEmbeddedFileSha1(self, embedded_name):
@@ -5019,8 +5156,11 @@ class RTFWindow:
         attachment = self.embedded_files.get(embedded_name)
         if attachment is None:
             return None
+        if attachment.get('opened_path') and os.path.isfile(attachment['opened_path']):
+            return attachment['opened_path']
         folder = tempfile.mkdtemp(dir=self.attachment_tempdir.name)
-        path = os.path.join(folder, attachment['filename'])
+        allow_current_user(folder)
+        path = os.path.join(folder, encode_filename(attachment['filename']))
         with open(path, 'wb') as output:
             output.write(attachment['data'])
         return path
@@ -5052,14 +5192,58 @@ class RTFWindow:
         return 'break'
 
     def openEmbeddedFile(self, embedded_name):
-        path = self.materializeEmbeddedFile(embedded_name)
-        if path is None:
-            return None
         try:
+            path = self.materializeEmbeddedFile(embedded_name)
+            if path is None:
+                return None
+            attachment = self.embedded_files[embedded_name]
+            attachment['opened_path'] = path
+            stat = os.stat(path)
+            attachment['opened_signature'] = (stat.st_mtime_ns, stat.st_size)
             self.openWithDefaultApplication(path)
-        except (AttributeError, OSError) as exc:
+        except (AttributeError, OSError, ValueError) as exc:
             messagebox.showerror('Could not open attachment', str(exc))
         return 'break'
+
+    def syncOpenedAttachments(self):
+        for document in list(self.open_documents_by_tab.values()):
+            live_windows = set(document.text.widget.window_names())
+            for name in set(document.embedded_files) - live_windows:
+                document.embedded_files.pop(name)['widget'].destroy()
+            live_images = set(document.text.image_names())
+            for name in set(document.embedded_images) - live_images:
+                document.embedded_images.pop(name)
+            document.tkinter_imagelist[:] = [image for image in document.tkinter_imagelist
+                                             if str(image) in live_images]
+            for attachment in document.embedded_files.values():
+                path = attachment.get('opened_path')
+                if not path:
+                    continue
+                try:
+                    stat = os.stat(path)
+                    signature = (stat.st_mtime_ns, stat.st_size)
+                    if signature == attachment.get('opened_signature'):
+                        continue
+                    with open(path, 'rb') as source:
+                        data = source.read()
+                    stat = os.stat(path)
+                    if signature != (stat.st_mtime_ns, stat.st_size):
+                        continue  # An external save is still in progress.
+                except OSError:
+                    continue  # Locked/replaced files are retried next tick.
+                attachment['data'] = data
+                attachment['opened_signature'] = signature
+                document.text.edit_modified(True)
+                document.dirty = bool(document.path)
+                self.updateDocumentTabTitle(document)
+
+    def pollOpenedAttachments(self):
+        self._attachment_after_id = None
+        try:
+            self.syncOpenedAttachments()
+        finally:
+            if self.window.winfo_exists():
+                self._attachment_after_id = self.window.after(1000, self.pollOpenedAttachments)
 
     def findTkImageByName(self, image_name):
         for tk_image in self.tkinter_imagelist:
@@ -5471,9 +5655,18 @@ class RTFWindow:
         if self.hasDirectRTFCommand(structure, 'supertexthr'):
             return self.createHorizontalRule(insertion_index)
 
+        if self.hasDirectRTFCommand(structure, 'supertextascii'):
+            return self.text.boxes.load(insertion_index, self.customRTFGroupValue(structure, 'supertextascii'))
+
         current_style = style.copy()
+        text_parts = []
+        def flush_text():
+            if text_parts:
+                self.insertStyledText(insertion_index, ''.join(text_parts), current_style)
+                text_parts.clear()
         for token in structure:
             if isinstance(token, list):
+                flush_text()
                 self._displayNestedRTFStructure(
                     token,
                     current_style.copy(),
@@ -5483,8 +5676,9 @@ class RTFWindow:
 
             token_type, token_value = token
             if token_type in {'TEXT', 'CMDPARAM'}:
-                self.insertStyledText(insertion_index, token_value, current_style)
+                text_parts.append(token_value)
             elif token_type == 'RTFCMD':
+                flush_text()
                 current_style = self.applyRTFCommandToStyle(
                     token_value,
                     current_style,
@@ -5494,10 +5688,11 @@ class RTFWindow:
                 print('ERROR: UNKNOWN PARSE TOKEN TO DISPLAY')
                 print(token)
 
+        flush_text()
         return None
 
     def customRTFGroupValue(self, structure, command):
-        group = self.findRTFGroup(structure, command)
+        group = structure if self.hasDirectRTFCommand(structure, command) else self.findRTFGroup(structure, command)
         if group is None:
             group = self.findRTFGroupWithDirectCommand(structure, command)
         if group is None:
@@ -5507,13 +5702,39 @@ class RTFWindow:
             if kind in {'TEXT', 'CMDPARAM'} and value.strip()
         )
 
+    def validateRTFObjects(self, structure):
+        """Reject damaged custom objects before replacing any current text."""
+        try:
+            if self.hasDirectRTFCommand(structure, 'supertextascii'):
+                AsciiBoxes.decode(self.customRTFGroupValue(structure, 'supertextascii'))
+                return
+            if self.hasDirectRTFCommand(structure, 'supertextfile'):
+                bytes.fromhex(self.customRTFGroupValue(structure, 'supertextfilename')).decode('utf-8')
+                reference = self.customRTFGroupValue(structure, 'supertextfileref')
+                if reference:
+                    if not BLOB_NAME.fullmatch(reference):
+                        raise ValueError('Invalid attachment reference')
+                else:
+                    encoded = self.customRTFGroupValue(structure, 'supertextdata')
+                    if len(encoded) % 2 or not re.fullmatch('[0-9a-fA-F]*', encoded):
+                        raise ValueError('Invalid attachment data')
+                return
+            for token in structure:
+                if isinstance(token, list):
+                    self.validateRTFObjects(token)
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            raise RTFParseError(f'Invalid embedded object: {exc}') from exc
+
     def displayRTFFileGroup(self, structure, insertion_index='end'):
         try:
             filename = bytes.fromhex(self.customRTFGroupValue(structure, 'supertextfilename')).decode('utf-8')
-            data = bytes.fromhex(self.customRTFGroupValue(structure, 'supertextdata'))
+            reference = self.customRTFGroupValue(structure, 'supertextfileref')
+            data = Attachment(filename, hex_data=self.customRTFGroupValue(structure, 'supertextdata'),
+                              reference=reference or None, owner=self.active_document)
+            if reference:
+                data.blob_path()  # Validate references without opening the blob.
         except (ValueError, UnicodeDecodeError) as exc:
-            print(f'Could not decode embedded file: {exc}')
-            return None
+            raise RTFParseError(f'Could not decode embedded file: {exc}') from exc
         return self.createEmbeddedFile(insertion_index, filename, data)
 
     def displayRTFHyperlinkGroup(self, structure, style, insertion_index='end'):
@@ -5633,6 +5854,7 @@ class RTFWindow:
         # parse the RTF using the RTF parser
         try:
             rt = RTFParser(data).parseme()
+            self.validateRTFObjects(rt)
         except RTFParseError as exc:
             messagebox.showerror('Error Reading Node', f'Could not parse node RTF: {exc}')
             return None
@@ -5663,25 +5885,14 @@ class RTFWindow:
             self.registerOpenDocumentPath(document)
 
         document.loading = True
-        document.tkinter_imagelist = []
-        document.embedded_images = {}
-        document.embedded_files = {}
-        document.horizontal_rules = {}
-        document.font_table = {0: self.DEFAULT_FONT_FAMILY}
-        document.color_table = {0: self.DEFAULT_TEXT_COLOR}
-        document.style_tags = {}
-        document.style_tag_names = {}
-        document.style_tag_counter = 0
-        document.hyperlink_tags = {}
-        document.hyperlink_tag_counter = 0
-        document.typing_style = self.defaultTextStyle()
-        document.formatting_undo_stack.clear()
-        document.formatting_redo_stack.clear()
-        document.current_text_cursor = self.TEXT_CURSOR
-        document.image_resize_state = None
+        self.resetDocumentState(document)
         self.activateDocument(document)
 
         try:
+            self.clearDocumentResources(document)
+            document.wrap_text = self.wrap_preferences.get(self.normalizeNoteOrderPath(document.relative_path), True)
+            document.text.set_wrap(document.wrap_text)
+            self.wrap_text_var.set(document.wrap_text)
             self.text.delete('1.0', 'end')
             self.text.edit_reset()
             self.displayNestedRTFStructure(rt)
@@ -5689,9 +5900,7 @@ class RTFWindow:
             self.text.edit_reset()
             self.text.edit_modified(False)
             document.dirty = False
-            document.content_hash = self.documentContentHash(
-                self.convertToRTF('1.0', 'end')
-            )
+            document.content_hash = self.documentContentHash(data)
             self.captureActiveDocumentState()
             self.updateDocumentTabTitle(document)
         finally:
@@ -5833,6 +6042,7 @@ class RTFWindow:
         initial_style_tags=None,
         initial_hyperlink_tags=None,
         standard_hyperlinks=False,
+        attachment_references=False,
     ):
         body = ''
         font_ids = {self.DEFAULT_FONT_FAMILY: 0}
@@ -5914,10 +6124,14 @@ class RTFWindow:
             if token_type == 'window' and token_value in self.embedded_files:
                 attachment = self.embedded_files[token_value]
                 filename_hex = attachment['filename'].encode('utf-8').hex()
-                data_hex = attachment['data'].hex()
+                command, data_hex = attachment.rtf_data(attachment_references)
                 body += (r'{\*\supertextfile '
                          r'{\supertextfilename ' + filename_hex + '}'
-                         r'{\supertextdata ' + data_hex + '}}')
+                         '{\\' + command + ' ' + data_hex + '}}')
+                continue
+
+            if token_type == 'window' and token_value in self.text.boxes.boxes:
+                body += r'{\*\supertextascii ' + self.text.boxes.serialize(token_value) + '}'
                 continue
 
             if token_type == 'window' and token_value in self.horizontal_rules:
@@ -6054,6 +6268,7 @@ class RTFWindow:
             initial_style_tags,
             initial_hyperlink_tags,
             standard_hyperlinks,
+            attachment_references=bool(self.openFile) and start == '1.0' and finish == 'end-1c' and not standard_hyperlinks,
         )
 
         if has_formatting or color_ids or len(font_ids) > 1:
@@ -6072,14 +6287,17 @@ class RTFWindow:
             messagebox.showerror(title='No open files to save', message='No open files to save')
             return False
 
-        data = self.convertToRTF('1.0', 'end')
+        self.syncOpenedAttachments()
         try:
-            with open(self.openFile, 'w', encoding='utf-8') as fi:
-                fi.write(data)
-            self.search_index.update_file(self.openFile)
-        except OSError as exc:
+            data = self.convertToRTF('1.0', 'end')
+            atomic_write(self.openFile, data.encode('utf-8'))
+        except (OSError, ValueError) as exc:
             messagebox.showerror('Error Saving Note', f'Could not save note: {exc}')
             return False
+        try:
+            self.search_index.update_file(self.openFile)
+        except Exception as exc:
+            self.LogWithDateTime('Search cache update failed:', exc)
 
         if self.active_document is not None:
             self.active_document.path = self.openFile
@@ -6136,6 +6354,7 @@ class RTFWindow:
                 with open(document.path, 'r') as fi:
                     data = fi.read()
             rt = RTFParser(data).parseme()
+            self.validateRTFObjects(rt)
         except (OSError, RTFParseError) as exc:
             messagebox.showerror(
                 'Error Reloading Node',
@@ -6277,6 +6496,14 @@ class RTFWindow:
         new_node_path = os.path.abspath(os.path.normpath(new_node_path))
         normalized_old_node_path = self.normalizedDocumentPath(old_node_path)
         old_note_path = self.normalizedDocumentPath(old_node_path + '.rtf')
+        old_relative = self.normalizeNoteOrderPath(os.path.relpath(old_node_path, self._node_root_path()))
+        new_relative = self.normalizeNoteOrderPath(os.path.relpath(new_node_path, self._node_root_path()))
+        self.wrap_preferences = {
+            new_relative + key[len(old_relative):] if key == old_relative or key.startswith(old_relative + '/') else key: value
+            for key, value in self.wrap_preferences.items()
+        }
+        if self.config_dict.has_section('document_wrapping'):
+            self.config_dict.set('document_wrapping', 'documents', json.dumps(self.wrap_preferences))
 
         for document in list(self.open_documents_by_tab.values()):
             if not document.path:
@@ -6445,7 +6672,7 @@ class RTFWindow:
             parent_relative_path = ''
 
         source_name = self.tree.item(node)['text']
-        duplicate_name = f'{source_name} copy'
+        duplicate_name = encode_filename(f'{source_name} copy')
         copy_number = 2
         while True:
             duplicate_relative_path = (
@@ -6456,7 +6683,7 @@ class RTFWindow:
             duplicate_path = self.resolveNodePath(duplicate_relative_path)
             if not os.path.exists(duplicate_path) and not os.path.exists(duplicate_path + '.rtf'):
                 break
-            duplicate_name = f'{source_name} copy {copy_number}'
+            duplicate_name = encode_filename(f'{source_name} copy {copy_number}')
             copy_number += 1
 
         try:
@@ -6507,7 +6734,7 @@ class RTFWindow:
         self.cancelMoveNode()
         self.cancelInlineRename()
         old_path = self.get_node_path(node)
-        new_path = self.tree.item(node)['text']
+        new_path = self.nodeDiskName(node)
         self.renameFileAndDir(node, old_path, new_path)
         return 'break'
 
@@ -6548,7 +6775,7 @@ class RTFWindow:
         old_path = self.get_node_path(source)
         new_path = os.path.join(
             self.get_node_path(destination),
-            self.tree.item(source)['text'],
+            self.nodeDiskName(source),
         )
         self.cancelMoveNode()
         if os.path.normcase(os.path.normpath(new_path)) == os.path.normcase(os.path.normpath(old_path)):
@@ -6572,9 +6799,10 @@ class RTFWindow:
             return None
         new_name = self.rename_entry.get().strip()
         self.cancelInlineRename()
-        if not new_name or new_name in ('.', '..') or os.path.basename(new_name) != new_name:
-            messagebox.showerror('Error Renaming Node', 'Enter a node name, not a path.')
+        if not new_name or new_name in ('.', '..'):
+            messagebox.showerror('Error Renaming Node', 'Enter a non-empty node name.')
             return None
+        new_name = encode_filename(new_name)
         parent_path = os.path.dirname(os.path.normpath(old_path))
         if parent_path == '.':
             parent_path = ''
@@ -6664,7 +6892,12 @@ class RTFWindow:
             self.createEmbeddedImage('insert', clipimg)
         else: # rtf data on the clipboard
             # parse it and display it as normal, to facilitate being able to copy-paste within SuperText
-            parsed_clip = RTFParser(clip_rtf_data).parseme()
+            try:
+                parsed_clip = RTFParser(clip_rtf_data).parseme()
+                self.validateRTFObjects(parsed_clip)
+            except RTFParseError as exc:
+                messagebox.showerror('Could not paste rich text', str(exc))
+                return 'break'
             self.replaceTextSelectionForPaste()
             paste_mark = '__paste_insert'
             self.text.mark_set(paste_mark, 'insert')
@@ -6679,62 +6912,41 @@ class RTFWindow:
     def copyFromClipboard(self, event=None):
         if not self.text.tag_ranges('sel'):
             return None
-        
-        sel_start = self.text.index('sel.first')
-        sel_end = self.text.index('sel.last')
-        
-        selected_text = self.text.dump(sel_start, sel_end)
-        
-        text_in_selection = self.dumpTextWithoutAlignmentPadding(selected_text)
-        plain_text_in_selection = self.plainTextForClipboard(text_in_selection)
-        imgs_in_selection = [x[1] for x in selected_text if 'image' in x]
-
-        ibytes = io.BytesIO()
-        #shifted_img = ImageTk.getimage(self.tkinter_imagelist[0])
-        #shifted_img.save(ibytes, 'DIB')
-        
+        start, end = self.text.index('sel.first'), self.text.index('sel.last')
+        dumped = self.text.dump(start, end)
+        text_parts = self.dumpTextWithoutAlignmentPadding(dumped)
+        windows = [value for kind, value, _ in dumped if kind == 'window']
+        images = [value for kind, value, _ in dumped if kind == 'image']
+        plain = self.plainTextForClipboard(text_parts)
+        # Prepare payloads before taking the OS clipboard lock. Reading a
+        # missing attachment must not leave that lock held or erase a cut.
+        rtf = self.convertToRTF(start, end, standard_hyperlinks=True).encode('utf-8') if text_parts or windows else None
+        if windows and not plain:
+            plain = '\n'.join(
+                self.text.boxes.boxes[name]['editor'].get('1.0', 'end-1c')
+                if name in self.text.boxes.boxes else self.embedded_files[name]['filename']
+                if name in self.embedded_files else '----'
+                for name in windows)
         self.clip.open_clipboard()
-        # this is needed for unknown reasons, the docs say this should lose the handle
-        self.clip.clear_clipboard()
-
-        if len(text_in_selection) > 0:
-            self.setClipboardPlainText(plain_text_in_selection)
-            self.clip.set_clipboard(
-                self.convertToRTF(
-                    sel_start,
-                    sel_end,
-                    standard_hyperlinks=True,
-                ).encode('utf-8'),
-                self.clip.RTF_NO_OBJ,
-            )
-            if any(
-                tag in self.hyperlink_tags
-                for token_type, tag, _ in selected_text
-                if token_type in {'tagon', 'tagoff'}
-            ) or any(
-                tag in self.hyperlink_tags
-                for tag in self.text.tag_names(sel_start)
-            ):
-                html_format = self.clip.register_format('HTML Format')
-                if html_format is not None:
-                    fragment = self.selectionAsHTML(selected_text, sel_start)
-                    self.clip.set_clipboard(
-                        self.clipboardHTMLPayload(fragment),
-                        html_format,
-                    )
-
-        if len(text_in_selection) == 0 and len(imgs_in_selection) > 0:
-            for embedded_image in imgs_in_selection:
-                tkimg = self.getPhotoImageForEmbeddedImage(embedded_image)
-                if tkimg is not None:
-                    ImageTk.getimage(tkimg).save(ibytes, 'DIB')
-                    self.clip.set_clipboard(ibytes.getvalue(), self.clip.BITMAP)
-                    break
-
-        self.clip.close_clipboard()
-        #self.window.clipboard_clear()
-        #clipboard_paste(ibytes.getvalue())
-        
+        try:
+            self.clip.clear_clipboard()
+            if rtf is not None:
+                self.setClipboardPlainText(plain)
+                self.clip.set_clipboard(rtf, self.clip.RTF_NO_OBJ)
+                if (any(value in self.hyperlink_tags for kind, value, _ in dumped
+                        if kind in {'tagon', 'tagoff'})
+                        or any(tag in self.hyperlink_tags for tag in self.text.tag_names(start))):
+                    html_format = self.clip.register_format('HTML Format')
+                    if html_format is not None:
+                        self.clip.set_clipboard(self.clipboardHTMLPayload(self.selectionAsHTML(dumped, start)), html_format)
+            elif images:
+                photo = self.getPhotoImageForEmbeddedImage(images[0])
+                if photo is not None:
+                    output = io.BytesIO()
+                    ImageTk.getimage(photo).save(output, 'DIB')
+                    self.clip.set_clipboard(output.getvalue(), self.clip.BITMAP)
+        finally:
+            self.clip.close_clipboard()
         return 'break'
 
     def cutTextSelection(self, event=None):
@@ -6761,12 +6973,12 @@ class RTFWindow:
         
         filename = os.path.basename(file)[:-4]
         
-        children = dict([[self.tree.item(x)['text'], x] for x in self.tree.get_children()])
+        children = {self.nodeDiskName(x): x for x in self.tree.get_children()}
         parent = ''
         
         for s in segments:
             parent = (children := children[s])
-            children = dict([[self.tree.item(x)['text'], x] for x in self.tree.get_children(children)])
+            children = {self.nodeDiskName(x): x for x in self.tree.get_children(children)}
         
         return parent
     
@@ -6786,12 +6998,17 @@ class RTFWindow:
         return self.tree.parent(node)
     
     # get the full file path of the node from the node itself
+    def nodeDiskName(self, node):
+        item = self.tree.item(node)
+        values = item.get('values', ())
+        return str(values[0]) if values and values[0] else item['text']
+
     def get_node_path(self, node):
         if len(node) == 0:
             return ''
-        basepath = self.tree.item(node)['text']
+        basepath = self.nodeDiskName(node)
         while (node := self.get_node_parent(node)) != '':
-            upper_node = self.tree.item(node)['text']
+            upper_node = self.nodeDiskName(node)
             basepath = upper_node + os.sep + basepath
         
         return basepath
@@ -6821,8 +7038,8 @@ class RTFWindow:
             self.tree.insert(
                 self.find_parent(fi),
                 'end',
-                text=os.path.basename(fi)[:-4],
-                values=('',),
+                text=decode_filename(os.path.basename(fi)[:-4]),
+                values=(os.path.basename(fi)[:-4],),
                 iid=self.getNextTkinterItemId(),
             )
         

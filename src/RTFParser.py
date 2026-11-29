@@ -1,9 +1,13 @@
+import re
+
+
 class RTFParseError(ValueError):
     pass
 
 
 class RTFParser:
     WHITESPACE = " \t\f\r\n\x00"
+    TEXT_SPAN = re.compile(r'[^{}\\ \t\f\r\n\x00]+')
 
     def __init__(self, rtfdata):
         self.rtf_text = rtfdata
@@ -22,6 +26,8 @@ class RTFParser:
         return tokens
 
     def _parse_group(self, pos, level):
+        if level > 200:
+            self._fail(pos, "group nesting is too deep")
         if pos >= len(self.rtf_text) or self.rtf_text[pos] != "{":
             self._fail(pos, "expected opening brace")
 
@@ -125,12 +131,10 @@ class RTFParser:
         if self.rtf_text[pos] in self.WHITESPACE:
             return self._text_token(self.rtf_text[pos], level), pos + 1
 
-        text_end = pos
-        while text_end < len(self.rtf_text):
-            char = self.rtf_text[text_end]
-            if char in "{}\\" or char in self.WHITESPACE:
-                break
-            text_end += 1
+        # Hex attachment/image payloads can be hundreds of megabytes. Scan in
+        # C rather than visiting every byte in the Python interpreter.
+        match = self.TEXT_SPAN.match(self.rtf_text, pos)
+        text_end = match.end() if match else pos
 
         if text_end == pos:
             self._fail(pos, "expected text")

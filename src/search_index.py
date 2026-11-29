@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 import sqlite3
 from typing import Iterable
@@ -42,6 +43,13 @@ def rtf_to_plain_text(rtf_data: str) -> str:
         if first_command in {"fonttbl", "colortbl", "pict"}:
             return
         if _has_direct_command(group, "supertextfile"):
+            return
+        if _has_direct_command(group, 'supertextascii'):
+            try:
+                encoded = ''.join(value for kind, value in group if kind in {'TEXT', 'CMDPARAM'})
+                output.append(json.loads(bytes.fromhex(encoded).decode('utf-8'))['text'])
+            except (ValueError, KeyError, TypeError):
+                pass
             return
         if _has_direct_command(group, "supertextlink"):
             for child in group:

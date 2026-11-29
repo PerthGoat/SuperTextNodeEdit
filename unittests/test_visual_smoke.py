@@ -101,8 +101,8 @@ class TestVisualSmoke(unittest.TestCase):
             try:
                 window.window.update_idletasks()
                 self.assertTrue(window.window.title().startswith("SuperText"))
-                self.assertGreaterEqual(window.window.winfo_width(), 1200)
-                self.assertGreaterEqual(window.window.winfo_height(), 650)
+                self.assertGreaterEqual(window.window.winfo_width(), min(1200, window.window.winfo_screenwidth() - 40))
+                self.assertGreaterEqual(window.window.winfo_height(), min(650, window.window.winfo_screenheight() - 140))
                 self.assertEqual(window.tree.column("#0")["anchor"], "w")
                 self.assertEqual(window.tree.heading("#0")["text"], "Nodes")
                 tree_style = ttk.Style(window.window)
@@ -137,8 +137,8 @@ class TestVisualSmoke(unittest.TestCase):
                 y = window.window.winfo_rooty()
                 width = window.window.winfo_width()
                 height = window.window.winfo_height()
-                self.assertGreaterEqual(width, 1000)
-                self.assertGreaterEqual(height, 600)
+                self.assertGreaterEqual(width, min(1000, window.window.winfo_screenwidth() - 40))
+                self.assertGreaterEqual(height, min(600, window.window.winfo_screenheight() - 140))
 
                 try:
                     screenshot = ImageGrab.grab(bbox=(x, y, x + width, y + height))

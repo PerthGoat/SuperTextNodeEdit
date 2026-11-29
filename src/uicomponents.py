@@ -1,4 +1,6 @@
 
+from __future__ import annotations
+
 import tkinter as tk
 from tkinter import ttk
 from collections.abc import Callable
@@ -27,7 +29,12 @@ class ScrollableText(tk.Frame):
         # set up scrollbar to scroll the text area
         scrolly = tk.Scrollbar(self, command=text.yview)
         scrolly.grid(row=0, column=1, sticky='nse') # won't auto-expand because column isn't configured with a weight
-        text.config(yscrollcommand=scrolly.set) # sets the scrollbar to match where the text is scrolled to
+        self.on_view_change = None
+        def update_scrollbar(first, last):
+            scrolly.set(first, last)
+            if self.on_view_change:
+                self.on_view_change()
+        text.config(yscrollcommand=update_scrollbar)
 
         # Unwrapped documents need horizontal navigation. Keep the scrollbar
         # out of the layout while wrapping is enabled so wrapped documents do
