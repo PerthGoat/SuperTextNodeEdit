@@ -28,7 +28,7 @@ class DocumentFind:
         ttk.Button(content, text='Next', command=self.step).grid(row=2, column=2)
         ttk.Button(content, text='Close', command=self.close).grid(row=2, column=3)
         ttk.Label(content, textvariable=self.status).grid(row=3, column=1, columnspan=3, sticky='w', pady=(8, 0))
-        self.query.trace_add('write', self.schedule)
+        self.query_trace = self.query.trace_add('write', self.schedule)
         self.popup.bind('<Return>', lambda e: self.step())
         self.popup.bind('<Shift-Return>', lambda e: self.step(-1))
         self.popup.bind('<Escape>', lambda e: self.close())
@@ -103,8 +103,10 @@ class DocumentFind:
         return 'break'
 
     def close(self):
+        self.query.trace_remove('write', self.query_trace)
         if self.after_id:
             self.popup.after_cancel(self.after_id)
         self.after_id = None
         self.clear_highlights()
+        self.matches.clear()
         self.popup.destroy()

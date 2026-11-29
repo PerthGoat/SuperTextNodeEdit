@@ -37,7 +37,7 @@ from PIL import Image, ImageTk, ImageGrab
 
 # user defined functions
 # scrollable textboxes
-from src.uicomponents import ScrollableText, ScrollableTreeView
+from src.uicomponents import FormattingRibbon, ScrollableText, ScrollableTreeView
 # RTF parsing
 from src.RTFParser import RTFParseError, RTFParser
 from src.search_index import NoteSearchIndex
@@ -93,6 +93,7 @@ SPECIAL_CHARACTER_GROUPS = (
         ),
     ),
 )
+RECENT_SYMBOL_LIMIT = 12
 
 @dataclass(order=True)
 class PrioritizedItem:
@@ -110,7 +111,8 @@ class FormattingHistoryEntry:
     finish: str
     before: list[StyleRun]
     after: list[StyleRun]
-    text: str
+    text_digest: bytes
+    baseline_hash: str
     modified_before: bool
     modified_after: bool
 
@@ -118,16 +120,27 @@ class FormattingHistoryEntry:
 class HorizontalRuleHistoryEntry:
     """Horizontal rules destroyed by one text deletion."""
     rule_indices: list[str]
-    text_before: str
-    text_after: str
+    text_before: bytes
+    text_after: bytes
+    baseline_hash: str
     modified_before: bool
     modified_after: bool
 
 CustomHistoryEntry = FormattingHistoryEntry | HorizontalRuleHistoryEntry
 
 @dataclass
+class NodeTreeView:
+    pane: ttk.PanedWindow
+    tree: ScrollableTreeView
+    note_tabs: ttk.Notebook
+    ribbon: FormattingRibbon
+    root_path: str = ''
+    documents_by_path: dict = field(default_factory=dict)
+    needs_refresh: bool = False
+
+@dataclass
 class OpenDocument:
-    """Editor and document-specific state for one open tab."""
+    """Editor and document-specific state for an open note."""
     tab_id: str
     text: Any
     path: str = ''
@@ -147,6 +160,7 @@ class OpenDocument:
         "font_family": "Consolas",
         "font_size": 12,
         "color": None,
+        "highlight": None,
         "bold": False,
         "italic": False,
         "underline": False,
@@ -160,6 +174,9 @@ class OpenDocument:
     content_hash: str = ''
     formatting_undo_stack: list[CustomHistoryEntry] = field(default_factory=list)
     formatting_redo_stack: list[CustomHistoryEntry] = field(default_factory=list)
+    window: tk.Toplevel | None = None
+    ribbon: FormattingRibbon | None = None
+    tree_view: NodeTreeView | None = None
 
 # this is the meat of the program, that joins together the uicomponents, RTF parser, and INI config into one functional UI and software
 class RTFWindow:
@@ -171,7 +188,11 @@ class RTFWindow:
     HYPERLINK_TAG_PREFIX = "rtf_hyperlink_"
     DEFAULT_FONT_FAMILY = "Consolas"
     DEFAULT_FONT_SIZE = 12
+    FONT_SIZES = (6, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72, 96)
     DEFAULT_TEXT_COLOR = None
+    BULLET = '•'
+    UNCHECKED_BOX = '☐'
+    CHECKED_BOX = '☑'
     TEXT_CURSOR = 'xterm'
     HYPERLINK_CURSOR = 'hand2'
     FORMAT_PAINTER_CURSOR = 'crosshair'
@@ -254,10 +275,12 @@ class RTFWindow:
         self.rename_entry = None
         self.move_source_node = None
         self.tree_single_click_after_id = None
-        self.ignore_next_tree_release = False
-        self.open_documents_by_tab = {}
-        self.open_documents_by_path = {}
+        self.node_preview_press = None
+        self.open_documents = {}
         self.active_document = None
+        self.tree_views = {}
+        self.active_tree_view: NodeTreeView
+        self.selected_node = ''
         
         # set up OS specific clipboard for copying images
         self.clip = Clipboard()
@@ -292,12 +315,13 @@ class RTFWindow:
             for after_id in (self._queue_after_id, self._attachment_after_id):
                 if after_id:
                     self.window.after_cancel(after_id)
-            for document in self.open_documents_by_tab.values():
+            for document in self.open_documents.values():
                 document.text.columns.destroy()
             self.attachment_tempdir.cleanup()
             original_destroy()
         self.window.destroy = destroyWindow
         self.window.bind('<Destroy>', self.cancelScheduledCenteredTextLayoutRefresh, add='+')
+        self.window.bind('<FocusIn>', self.activateMainEditor, add='+')
         self.window.protocol('WM_DELETE_WINDOW', self.closeWindow)
         
         self.tkinter_font = font.Font(family='Consolas', size=12)
@@ -327,19 +351,6 @@ class RTFWindow:
         self.column_mode_var = tk.BooleanVar(value=False)
         self.createMenuBar()
         
-        # window design goes here
-        
-        # panedwindow allows dynamic resize by user
-        panedWin = ttk.PanedWindow(self.window, orient='horizontal')
-        panedWin.pack(fill='both', expand=True)
-
-        # first the file tree
-        treeFrame = tk.Frame(panedWin)
-        #treeFrame.grid(row=0, column=0, sticky='nsw') # not 100% fill
-        panedWin.add(treeFrame)
-
-        # browse is used because multiselect is hard, and this works fine for a tree-based text editor
-        
         # Treeview themes use a fixed default row height that can be shorter
         # than our configured font, especially with Windows display scaling.
         # Size rows from the actual font metrics and leave a little vertical
@@ -350,17 +361,18 @@ class RTFWindow:
             font=self.tkinter_font,
             rowheight=self.tkinter_font.metrics('linespace') + 4,
         )
-        
-        self.tkintertree_itemid = 0
-
-
-        # moving the width from a minimum width, to a starting width
-        self.tree = ScrollableTreeView(treeFrame, width=230, selectmode='browse')
-        self.tree.pack(anchor='w', fill='both', expand=True) # treeview is anchored to the west
-        self.tree.heading('#0', text='Nodes', anchor='w') # set the default heading name and width
-        self.tree.column('#0', anchor='w')
+        self.tree_tabs = ttk.Notebook(self.window)
+        self.tree_tabs.pack(fill='both', expand=True)
+        self.tree_tabs.bind('<<NotebookTabChanged>>', self.onTreeViewChanged)
+        self.tree_tabs.enable_traversal()
+        self.bindContextMenu(self.tree_tabs, self.showTreeTabContextMenu)
+        self.tree_tab_context_menu = tk.Menu(self.window, tearoff=False)
+        self.tree_tab_context_menu.add_command(label='Close Tree Tab', command=self.closeCurrentTreeTab)
 
         self.node_context_menu = tk.Menu(self.window, tearoff=False)
+        self.node_context_menu.add_command(label='Open Tree in New Tab', command=self.openSelectedTreeTab)
+        self.node_context_menu.add_command(label='Open in New Window', command=self.openSelectedNoteInNewWindow)
+        self.node_context_menu.add_separator()
         self.node_context_menu.add_command(label='Rename', command=self.renameNode)
         self.node_context_menu.add_command(label='Duplicate', command=self.duplicateNode)
         self.node_context_menu.add_command(label='Move', command=self.beginMoveNode)
@@ -372,52 +384,10 @@ class RTFWindow:
         self.node_context_menu.add_separator()
         self.node_context_menu.add_command(label='Archive', command=self.archiveSelectedNode)
         self.node_context_menu.add_command(label='Delete', command=self.deleteNode)
-        self.bindContextMenu(self.tree, self.showNodeContextMenu)
-        self.tree.bind('<Button-1>', self.completeMoveNode, add='+')
         self.window.bind_all('<Escape>', self.cancelNodeInteraction, add='+')
-        
-        # bind a callback for horizontal scroll adjustment
-        self.tree.bind('<<TreeviewSelect>>', lambda e: self.queueNotebookAction(3, self.treeOpenClose, e))
-        # Delay a single-click preview long enough to distinguish it from a
-        # double-click, which explicitly opens a separate tab.
-        self.tree.bind('<ButtonRelease-1>', self.scheduleNodePreview, add='+')
-        self.tree.bind('<Double-1>', self.openNodeFromTreeDoubleClick)
-        self.tree.bind(
-            f'<{self.alternate_modifier}-Up>',
-            self.moveSelectedNodeUp,
-            add='+',
-        )
-        self.tree.bind(
-            f'<{self.alternate_modifier}-Down>',
-            self.moveSelectedNodeDown,
-            add='+',
-        )
-        for arrow_key in ('Up', 'Down', 'Left', 'Right'):
-            self.tree.bind(
-                f'<KeyRelease-{arrow_key}>',
-                self.previewSelectedNodeFromKeyboard,
-                add='+',
-            )
-
-        # bind a callback for treeview open so that lazy loading is possible
-        # this is lower priority than lazyUnload so then it always will run after lazyUnload if they are both in the queue
-        self.tree.bind('<<TreeviewOpen>>', lambda e: self.queueNotebookAction(2, self.lazyloadNodes, e))
-        # treeview close is used to help save memory on lazy-load by clearing old stuff
-        self.tree.bind('<<TreeviewClose>>', lambda e: self.queueNotebookAction(1, self.lazyUnloadNodes, e))
-
-        # end file tree
-        
-        # start tabbed text area
-        textFrame = tk.Frame(panedWin)
-        panedWin.add(textFrame)
-        self.editor_tabs = ttk.Notebook(textFrame)
-        self.notebook = self.editor_tabs
-        self.editor_tabs.pack(fill='both', expand=True)
-        self.editor_tabs.bind('<<NotebookTabChanged>>', self.onEditorTabChanged)
-        self.editor_tabs.bind('<Button-2>', self.closeTabAtEvent)
-        self.bindContextMenu(self.editor_tabs, self.showTabContextMenu)
 
         self.tab_context_menu = tk.Menu(self.window, tearoff=False)
+        self.tab_context_menu.add_command(label='Open in New Window', command=self.openCurrentTabInNewWindow)
         self.tab_context_menu.add_command(
             label='Reload from Disk',
             command=self.reloadCurrentDocument,
@@ -429,18 +399,9 @@ class RTFWindow:
         self.text_context_menu = tk.Menu(self.window, tearoff=False)
         self.rebuildTextContextMenu()
 
-        initial_document = self.createDocumentTab()
-        self.activateDocument(initial_document)
-        
-        # end textarea
-        
-        # holds the currently selected node
-        self.selected_node: str = ''
-
-        # holds all of the node item ids
-        self.item_ids : list = []
-
-        self.queueNotebookAction(0, self.populateNodeTree)
+        self.all_notes_view = self.createTreeView()
+        self.selectTreeView(self.all_notes_view)
+        self.queueNotebookAction(0, self.loadAllNotesTree)
 
         # Tk widgets are not thread-safe, so queued UI work is drained from the
         # Tk event loop instead of a background thread.
@@ -451,9 +412,159 @@ class RTFWindow:
         if self.start_mainloop:
             self.window.mainloop()
 
+    @property
+    def tree(self):
+        return self.active_tree_view.tree
+
+    @property
+    def editor_tabs(self):
+        return self.active_tree_view.note_tabs
+
+    @property
+    def notebook(self):
+        return self.editor_tabs
+
+    @property
+    def formatting_ribbon(self):
+        return self.active_tree_view.ribbon
+
+    @property
+    def open_documents_by_path(self):
+        return self.active_tree_view.documents_by_path
+
+    def createTreeView(self, root_path=''):
+        pane = ttk.PanedWindow(self.tree_tabs, orient='horizontal')
+        tree_frame = tk.Frame(pane)
+        pane.add(tree_frame)
+        tree = ScrollableTreeView(tree_frame, width=230, selectmode='browse')
+        tree.pack(fill='both', expand=True)
+        tree.heading('#0', text='Nodes', anchor='w')
+        tree.column('#0', anchor='w')
+
+        self.bindContextMenu(tree, self.showNodeContextMenu)
+        tree.bind('<Button-1>', self.onTreeButtonPress)
+        tree.bind('<ButtonRelease-1>', self.scheduleNodePreview, add='+')
+        tree.bind('<Double-1>', self.openNodeFromTreeDoubleClick)
+        tree.bind(f'<{self.alternate_modifier}-Up>', self.moveSelectedNodeUp, add='+')
+        tree.bind(f'<{self.alternate_modifier}-Down>', self.moveSelectedNodeDown, add='+')
+        for key in ('Up', 'Down', 'Left', 'Right'):
+            tree.bind(f'<KeyRelease-{key}>', self.previewSelectedNodeFromKeyboard, add='+')
+        tree.bind('<<TreeviewSelect>>', self.treeOpenClose)
+        tree.bind('<<TreeviewOpen>>', self.lazyloadNodes)
+        tree.bind('<<TreeviewClose>>', self.lazyUnloadNodes)
+
+        editor_frame = tk.Frame(pane)
+        pane.add(editor_frame, weight=1)
+        # A pane created offscreen has no usable width until its first map.
+        def set_initial_sash():
+            if pane.winfo_exists():
+                pane.sashpos(0, tree.winfo_reqwidth())
+
+        def position_tree(event):
+            pane.unbind('<Map>', map_binding)
+            self.window.after_idle(set_initial_sash)
+
+        map_binding = pane.bind('<Map>', position_tree)
+        note_tabs = ttk.Notebook(editor_frame)
+        ribbon = self.createFormattingRibbon(editor_frame, note_tabs=note_tabs)
+        note_tabs.pack(fill='both', expand=True)
+        note_tabs.bind('<<NotebookTabChanged>>', self.onEditorTabChanged)
+        note_tabs.bind('<Button-2>', self.closeTabAtEvent)
+        self.bindContextMenu(note_tabs, self.showTabContextMenu)
+
+        view = NodeTreeView(pane, tree, note_tabs, ribbon, root_path)
+        self.tree_views[str(pane)] = view
+        self.tree_tabs.add(pane, text=self.treeViewTitle(view))
+        self.createDocumentTab(view=view)
+        return view
+
+    def treeViewTitle(self, view):
+        if not view.root_path:
+            return 'All Notes'
+        return ' \u203a '.join(decode_filename(part) for part in view.root_path.split(os.sep))
+
+    def selectTreeView(self, view):
+        if getattr(self, 'active_tree_view', None) is view:
+            return
+        self.cancelPendingNodePreview()
+        self.cancelMoveNode()
+        self.cancelInlineRename()
+        self.active_tree_view = view
+        self.tree_tabs.select(view.pane)
+        if view.needs_refresh:
+            self.refreshCurrentTree()
+        self.treeOpenClose(None)
+        document = self.open_documents.get(view.note_tabs.select())
+        self.activateDocument(document, select_tab=False)
+
+    def onTreeViewChanged(self, event):
+        view = self.tree_views.get(self.tree_tabs.select())
+        if event.widget is self.tree_tabs and view is not None and view is not self.active_tree_view:
+            self.selectTreeView(view)
+            document = self.open_documents.get(view.note_tabs.select())
+            if document is not None:
+                document.text.focus_set()
+
+    def loadAllNotesTree(self):
+        if self.active_tree_view is self.all_notes_view:
+            self.populateNodeTree()
+        else:
+            self.all_notes_view.needs_refresh = True
+
+    def openSelectedTreeTab(self):
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        root_path = self.get_node_path(selection[0])
+        for view in self.tree_views.values():
+            if os.path.normcase(view.root_path) == os.path.normcase(root_path):
+                self.selectTreeView(view)
+                return view
+        view = self.createTreeView(root_path)
+        view.needs_refresh = True
+        self.selectTreeView(view)
+        self.tryReadShowRTF(None)
+        self.text.focus_set()
+        return view
+
+    def showTreeTabContextMenu(self, event):
+        try:
+            index = self.tree_tabs.index(f'@{event.x},{event.y}')
+        except tk.TclError:
+            return None
+        view = self.tree_views[self.tree_tabs.tabs()[index]]
+        if view is self.all_notes_view:
+            return None
+        self.selectTreeView(view)
+        return self.postContextMenu(self.tree_tab_context_menu, event)
+
+    def removeTreeView(self, view):
+        self.tree_tabs.forget(view.pane)
+        del self.tree_views[str(view.pane)]
+        view.pane.destroy()
+
+    def closeCurrentTreeTab(self):
+        view = self.active_tree_view
+        if view is self.all_notes_view:
+            return None
+        self.syncOpenedAttachments()
+        documents = [self.open_documents[tab_id] for tab_id in view.note_tabs.tabs()]
+        if any(doc.path and doc.text.edit_modified() for doc in documents):
+            save = messagebox.askyesnocancel(
+                'Save changes?', 'Save changes to notes in this tree tab before closing?',
+                parent=self.window,
+            )
+            if save is None or (save and self.saveModifiedDocuments(documents) is None):
+                return None
+        for document in documents:
+            self.closeDocument(document.tab_id, force=True, create_placeholder=False)
+        self.selectTreeView(self.all_notes_view)
+        self.removeTreeView(view)
+        return 'break'
+
     def bindTextEditor(self, editor):
-        """Attach the document editing behavior to a tab's text widget."""
-        self.bindContextMenu(editor, self.showTextContextMenu)
+        """Attach editing behavior to a document's text widget."""
+        self.bindContextMenu(editor, lambda event: self.showTextContextMenu(event, editor))
         editor.bind(f'<{self.alternate_modifier}-z>', self.toggleTextWrapping)
         self.bindShortcut(editor, 'v', self.pasteFromClipboard)
         self.bindShortcut(editor, 'c', self.copyFromClipboard)
@@ -468,7 +579,9 @@ class RTFWindow:
         self.bindShortcut(editor, 'k', self.showInsertHyperlinkDialog)
         self.bindShortcut(editor, 'e', lambda _: self.toggleCenterAlignmentForSelection())
         self.bindShortcut(editor, 'c', self.toggleFormatPainter, shift=True)
+        editor.bind(f'<{self.primary_modifier}-Return>', self.toggleChecklistItem)
         editor.bind('<KeyPress>', self.insertTypedTextWithCurrentStyle, add='+')
+        editor.bind('<BackSpace>', self.removeListMarkerFromKey, add='+')
         editor.bind('<BackSpace>', self.deleteHorizontalRuleFromKey, add='+')
         editor.bind('<Delete>', self.deleteHorizontalRuleFromKey, add='+')
         editor.bind('<KeyRelease>', self.scheduleToolbarStyleUpdate, add='+')
@@ -481,6 +594,7 @@ class RTFWindow:
         editor.bind('<Configure>', self.scheduleTableLayoutRefresh, add='+')
         editor.bind('<Configure>', self.scheduleHorizontalRuleLayoutRefresh, add='+')
         editor.bind('<Motion>', self.updateImageResizeCursor, add='+')
+        editor.bind('<ButtonPress-1>', self.clickChecklistItem, add='+')
         editor.bind('<ButtonPress-1>', self.beginImageResize, add='+')
         editor.bind('<B1-Motion>', self.dragImageResize, add='+')
         editor.bind('<ButtonRelease-1>', self.finishImageResize, add='+')
@@ -490,6 +604,43 @@ class RTFWindow:
             lambda _event, current_editor=editor: self.onDocumentModified(current_editor),
             add='+',
         )
+
+    def createFormattingRibbon(self, parent, document=None, note_tabs=None):
+        def apply(command):
+            target = self.open_documents.get(note_tabs.select()) if note_tabs is not None else document
+            if target is None or not target.path:
+                return None
+            if self.active_document is not target:
+                self.activateDocument(target)
+            self.cancelScheduledToolbarStyleUpdate()
+            command()
+            self.setToolbarStyleVars(self.currentFormattingStyle())
+            target.text.focus_set()
+
+        def apply_font(family):
+            apply(lambda: self.applyStylePropertyToSelection('font_family', family))
+
+        def apply_size(size):
+            if size == FormattingRibbon.CUSTOM_SIZE:
+                apply(self.askForFontSize)
+            else:
+                apply(lambda: self.applyStylePropertyToSelection('font_size', int(size)))
+
+        ribbon = FormattingRibbon(
+            parent, self.font_values, self.FONT_SIZES, apply_font, apply_size,
+            bold=lambda: apply(self.toggleBoldForSelection),
+            italic=lambda: apply(self.toggleItalicForSelection),
+            underline=lambda: apply(self.toggleUnderlineForSelection),
+            center=lambda: apply(self.toggleCenterAlignmentForSelection),
+            choose_color=lambda: apply(self.chooseTextColorForSelection),
+            choose_highlight=lambda: apply(self.chooseHighlightColorForSelection),
+            clear_highlight=lambda: apply(self.clearHighlightForSelection),
+            bullets=lambda: apply(self.toggleBulletedList),
+            checklist=lambda: apply(self.toggleChecklist),
+        )
+        ribbon.pack(side='top', fill='x')
+        ttk.Separator(parent).pack(side='top', fill='x')
+        return ribbon
 
     def bindShortcut(self, widget, key, callback, shift=False, add=None):
         """Bind a primary-key shortcut using Command on macOS and Ctrl elsewhere."""
@@ -513,9 +664,15 @@ class RTFWindow:
             widget.bind('<Button-2>', callback)
             widget.bind('<Control-Button-1>', callback)
 
-    def createDocumentTab(self, path='', relative_path=''):
+    def postContextMenu(self, menu, event):
+        self.cancelPendingNodePreview()
+        # Tk releases its menu grab when the popup is dismissed.
+        menu.tk_popup(event.x_root, event.y_root)
+        return 'break'
+
+    def createDocumentEditor(self, parent, path, relative_path, window=None):
         editor = ScrollableText(
-            self.editor_tabs,
+            parent,
             font=self.tkinter_font,
             cursor=self.TEXT_CURSOR,
             undo=True,
@@ -529,13 +686,18 @@ class RTFWindow:
         self.bindTextEditor(editor)
         editor.columns = ColumnEditor(editor.widget)
         editor.boxes = AsciiBoxes(editor.widget, lambda: editor.edit_modified(True))
-        editor.on_view_change = lambda: (editor.boxes.schedule(), editor.columns.schedule())
+        def refresh_view():
+            editor.boxes.schedule()
+            editor.columns.schedule()
+
+        editor.on_view_change = refresh_view
         tab_id = str(editor)
         document = OpenDocument(
             tab_id=tab_id,
             text=editor,
             path=path,
             relative_path=relative_path,
+            window=window,
         )
         document.wrap_text = self.wrap_preferences.get(self.normalizeNoteOrderPath(relative_path), True)
         editor.before_delete = (
@@ -543,11 +705,17 @@ class RTFWindow:
             self.beforeDocumentTextDelete(current_editor, start, finish)
         )
         editor.after_delete = self.afterDocumentTextDelete
-        self.open_documents_by_tab[tab_id] = document
+        self.open_documents[tab_id] = document
+        editor.edit_modified(False)
+        return document
+
+    def createDocumentTab(self, path='', relative_path='', view=None):
+        view = view or self.active_tree_view
+        document = self.createDocumentEditor(view.note_tabs, path, relative_path)
+        document.tree_view = view
         if path:
             self.registerOpenDocumentPath(document)
-        self.editor_tabs.add(editor, text=self.documentTabTitle(document))
-        editor.edit_modified(False)
+        view.note_tabs.add(document.text, text=self.documentTabTitle(document))
         return document
 
     def normalizedDocumentPath(self, path):
@@ -556,32 +724,34 @@ class RTFWindow:
         return os.path.normcase(os.path.abspath(os.path.normpath(path)))
 
     def registerOpenDocumentPath(self, document):
-        if document.path:
-            self.open_documents_by_path[
+        if document.path and document.tree_view is not None:
+            document.tree_view.documents_by_path[
                 self.normalizedDocumentPath(document.path)
             ] = document
         return document
 
     def unregisterOpenDocumentPath(self, document, path=None):
         normalized_path = self.normalizedDocumentPath(path or document.path)
-        if not normalized_path:
+        if not normalized_path or document.tree_view is None:
             return None
-        if self.open_documents_by_path.get(normalized_path) is not document:
+        documents_by_path = document.tree_view.documents_by_path
+        if documents_by_path.get(normalized_path) is not document:
             return None
 
         replacement = next(
             (
                 candidate
-                for candidate in reversed(list(self.open_documents_by_tab.values()))
+                for candidate in reversed(list(self.open_documents.values()))
                 if candidate is not document
+                and candidate.tree_view is document.tree_view
                 and self.normalizedDocumentPath(candidate.path) == normalized_path
             ),
             None,
         )
         if replacement is None:
-            self.open_documents_by_path.pop(normalized_path, None)
+            documents_by_path.pop(normalized_path, None)
         else:
-            self.open_documents_by_path[normalized_path] = replacement
+            documents_by_path[normalized_path] = replacement
         return replacement
 
     def documentTabTitle(self, document):
@@ -595,7 +765,11 @@ class RTFWindow:
 
     def updateDocumentTabTitle(self, document):
         try:
-            self.editor_tabs.tab(document.tab_id, text=self.documentTabTitle(document))
+            title = self.documentTabTitle(document)
+            if document.window is None:
+                document.tree_view.note_tabs.tab(document.tab_id, text=title)
+            else:
+                document.window.title(f'{title} \u2014 SuperText')
         except tk.TclError:
             pass
 
@@ -660,15 +834,18 @@ class RTFWindow:
         # cursor on the text widget while the cache already says "xterm".
         self.configureTextCursor(self.current_text_cursor, force=True)
 
-        if select_tab and self.editor_tabs.select() != document.tab_id:
-            self.editor_tabs.select(document.tab_id)
+        if select_tab and document.tree_view is not None:
+            document.tree_view.note_tabs.select(document.tab_id)
         document.text.set_wrap(document.wrap_text)
         self.wrap_text_var.set(document.wrap_text)
         self.column_mode_var.set(document.text.columns.mode)
         document.text.boxes.schedule()
         if self.document_find is not None and self.document_find.exists():
             self.document_find.schedule()
-        self.setToolbarStyleVars(self.typing_style)
+        ribbon = self.activeFormattingRibbon()
+        if ribbon is not None:
+            ribbon.set_enabled(bool(document.path))
+        self.setToolbarStyleVars(self.currentFormattingStyle())
         self.scheduleCenteredTextLayoutRefresh()
         self.scheduleTableLayoutRefresh()
         self.scheduleHorizontalRuleLayoutRefresh()
@@ -696,7 +873,7 @@ class RTFWindow:
         document.image_resize_state = None
 
     def replaceDocumentContent(self, document, parsed_rtf, content_hash, dirty):
-        """Replace one tab from a shared node snapshot without selecting it."""
+        """Replace one editor from a shared node snapshot without selecting it."""
         original_document = self.active_document
         document.loading = True
         self.resetDocumentState(document)
@@ -715,6 +892,7 @@ class RTFWindow:
             self.text.edit_modified(bool(dirty))
             document.dirty = bool(dirty)
             document.content_hash = content_hash
+            self.updateToolbarStyleFromSelection()
             self.captureActiveDocumentState()
             self.updateDocumentTabTitle(document)
         finally:
@@ -727,14 +905,14 @@ class RTFWindow:
                 )
 
     def synchronizeOpenDocumentCopies(self, document, data=None, dirty=None):
-        """Copy the latest content to every other tab showing the same node."""
+        """Copy the latest content to every other editor showing the same node."""
         if document is None or not document.path or document is not self.active_document:
             return None
 
         normalized_path = self.normalizedDocumentPath(document.path)
         copies = [
             candidate
-            for candidate in self.open_documents_by_tab.values()
+            for candidate in self.open_documents.values()
             if candidate is not document
             and self.normalizedDocumentPath(candidate.path) == normalized_path
         ]
@@ -766,9 +944,19 @@ class RTFWindow:
             )
         return None
 
+    def activateMainEditor(self, event=None):
+        if self.active_document is None or self.active_document.tree_view is not self.active_tree_view:
+            self.activateDocument(self.open_documents.get(self.editor_tabs.select()), select_tab=False)
+
     def onEditorTabChanged(self, event=None):
+        if event is not None and event.widget is not self.editor_tabs:
+            return None
+        if self.active_document is not None and self.active_document.window is not None:
+            focus = self.window.focus_displayof()
+            if focus is not None and focus.winfo_toplevel() is self.active_document.window:
+                return None
         tab_id = self.editor_tabs.select()
-        document = self.open_documents_by_tab.get(tab_id)
+        document = self.open_documents.get(tab_id)
         if document is None:
             return None
         self.activateDocument(document, select_tab=False)
@@ -778,7 +966,7 @@ class RTFWindow:
         return None
 
     def onDocumentModified(self, editor):
-        document = self.open_documents_by_tab.get(str(editor))
+        document = self.open_documents.get(str(editor))
         if document is None:
             return None
         modified = bool(editor.edit_modified())
@@ -803,6 +991,7 @@ class RTFWindow:
         return None
 
     def selectDocumentTab(self, document):
+        self.selectTreeView(document.tree_view)
         self.activateDocument(document)
         document.text.focus_set()
         return document
@@ -824,12 +1013,12 @@ class RTFWindow:
         if tab_id is None:
             return None
         self.editor_tabs.select(tab_id)
-        self.activateDocument(self.open_documents_by_tab.get(tab_id), select_tab=False)
-        try:
-            self.tab_context_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.tab_context_menu.grab_release()
-        return 'break'
+        document = self.open_documents[tab_id]
+        self.activateDocument(document, select_tab=False)
+        self.tab_context_menu.entryconfigure(
+            'Open in New Window', state='normal' if document.path else 'disabled',
+        )
+        return self.postContextMenu(self.tab_context_menu, event)
 
     def closeCurrentTab(self, event=None):
         tab_id = self.editor_tabs.select()
@@ -845,50 +1034,62 @@ class RTFWindow:
         return 'break'
 
     def closeDocumentTab(self, tab_id, force=False, create_placeholder=True):
+        return self.closeDocument(tab_id, force, create_placeholder)
+
+    def closeDocument(self, document_id, force=False, create_placeholder=True):
         self.syncOpenedAttachments()
-        document = self.open_documents_by_tab.get(tab_id)
+        document = self.open_documents.get(document_id)
         if document is None:
             return True
 
         if document is self.active_document:
             self.captureActiveDocumentState()
-        if document.dirty and not force:
+        if document.path and document.text.edit_modified() and not force:
             answer = messagebox.askyesnocancel(
                 'Save changes?',
                 f'Save changes to {self.documentTabTitle(document).lstrip("* ")} before closing?',
+                parent=document.window or self.window,
             )
             if answer is None:
                 return False
             if answer:
-                self.activateDocument(document)
+                self.activateDocument(document, select_tab=False)
                 if not self.writeCurrentDocument(show_confirmation=False):
                     return False
 
-        if document.path:
+        if document.window is None:
             self.unregisterOpenDocumentPath(document)
-        self.open_documents_by_tab.pop(tab_id, None)
+        self.open_documents.pop(document_id, None)
         if document is self.active_document:
+            self.cancelScheduledToolbarStyleUpdate()
+            self.cancelScheduledCenteredTextLayoutRefresh()
+            self.cancelScheduledTableLayoutRefresh()
+            self.cancelScheduledHorizontalRuleLayoutRefresh()
             self.active_document = None
         try:
-            self.editor_tabs.forget(tab_id)
             document.text.columns.destroy()
-            document.text.destroy()
+            if document.window is None:
+                document.tree_view.note_tabs.forget(document_id)
+                document.text.destroy()
+            else:
+                document.window.destroy()
         except tk.TclError:
             pass
 
-        remaining_tabs = self.editor_tabs.tabs()
-        if remaining_tabs:
-            self.activateDocument(
-                self.open_documents_by_tab.get(self.editor_tabs.select()),
-                select_tab=False,
-            )
-        elif create_placeholder:
-            self.activateDocument(self.createDocumentTab())
+        view = document.tree_view
+        if create_placeholder and view is not None and not view.note_tabs.tabs():
+            self.createDocumentTab(view=view)
+        if self.active_document is None:
+            self.activateMainEditor()
         return True
 
     def closeWindow(self):
-        for tab_id in list(self.editor_tabs.tabs()):
-            if not self.closeDocumentTab(tab_id, create_placeholder=False):
+        for document_id in list(self.open_documents):
+            if not self.closeDocument(document_id, create_placeholder=False):
+                for view in self.tree_views.values():
+                    if not view.note_tabs.tabs():
+                        self.createDocumentTab(view=view)
+                self.activateMainEditor()
                 return None
         self.window.destroy()
         return 'break'
@@ -907,14 +1108,133 @@ class RTFWindow:
         self.tree.focus(item=node)
         self.selected_node = node
 
-        try:
-            self.node_context_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.node_context_menu.grab_release()
+        return self.postContextMenu(self.node_context_menu, event)
 
-        return 'break'
+    def openSelectedNoteInNewWindow(self):
+        selection = self.tree.selection()
+        if selection:
+            return self.openNoteInNewWindow(self.get_node_path(selection[0]))
+        return None
+
+    def openCurrentTabInNewWindow(self):
+        document = self.open_documents.get(self.editor_tabs.select())
+        if document is not None and document.path:
+            return self.openNoteInNewWindow(document.relative_path)
+        return None
+
+    def findNoteWindow(self, normalized_path):
+        return next((
+            document for document in self.open_documents.values()
+            if document.window is not None and self.normalizedDocumentPath(document.path) == normalized_path
+        ), None)
+
+    def snapshotOpenDocument(self, document):
+        self.syncOpenedAttachments()
+        original_document = self.active_document
+        if original_document is not document:
+            self.activateDocument(document, select_tab=False, synchronize_current=False)
+        try:
+            data = self.convertToRTF('1.0', 'end')
+            document.content_hash = self.documentContentHash(data)
+            return data, bool(document.text.edit_modified())
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Error Reading Node', f'Could not open note: {exc}', parent=self.window)
+            return None
+        finally:
+            if original_document is not document:
+                self.activateDocument(original_document, select_tab=False, synchronize_current=False)
+
+    def openNoteInNewWindow(self, relative_path):
+        """Open a single note, using an already open copy when available."""
+        relative_path = os.path.normpath(relative_path)
+        if relative_path == '.':
+            return None
+        self.cancelPendingNodePreview()
+        try:
+            if os.path.isabs(relative_path):
+                raise ValueError('Expected a note path relative to the notebook')
+            path = self.resolveNodePath(relative_path) + '.rtf'
+        except ValueError as exc:
+            messagebox.showerror('Error Reading Node', str(exc), parent=self.window)
+            return None
+        normalized_path = self.normalizedDocumentPath(path)
+        document = self.findNoteWindow(normalized_path)
+        if document is not None:
+            if self.active_document is not document:
+                self.activateDocument(document)
+            document.window.deiconify()
+            document.window.lift()
+            document.text.widget.focus_force()
+            return document
+
+        source = self.active_document
+        if source is None or self.normalizedDocumentPath(source.path) != normalized_path:
+            source = self.open_documents_by_path.get(normalized_path) or self.findOpenDocument(normalized_path)
+
+        dirty = False
+        if source is not None:
+            snapshot = self.snapshotOpenDocument(source)
+            if snapshot is None:
+                return None
+            data, dirty = snapshot
+        else:
+            data = self.readNoteFile(path)
+            if data is None:
+                return None
+
+        parsed_rtf = self.parseNoteForOpening(data)
+        if parsed_rtf is None:
+            return None
+
+        window = tk.Toplevel(self.window)
+        window.withdraw()
+        width = min(760, window.winfo_screenwidth() - 40)
+        height = min(520, window.winfo_screenheight() - 140)
+        window.geometry(f'{width}x{height}')
+        document = self.createDocumentEditor(window, path, relative_path, window=window)
+        document.text.configure(padx=8, pady=6)
+        document.ribbon = self.createFormattingRibbon(window, document)
+        actions = ttk.Frame(window, padding=(8, 6))
+        actions.pack(side='bottom', fill='x')
+        document.text.pack(fill='both', expand=True)
+
+        def save(event=None):
+            if self.active_document is not document:
+                self.activateDocument(document)
+            return self.saveRTFShortcut(event)
+
+        def close(event=None):
+            self.closeDocument(document.tab_id)
+            return 'break'
+
+        ttk.Button(actions, text='Save', command=save).pack(side='right')
+        self.bindShortcut(window, 's', save)
+        self.bindShortcut(window, 'w', close)
+        window.protocol('WM_DELETE_WINDOW', close)
+
+        def activate(event):
+            if self.active_document is not document:
+                self.activateDocument(document)
+
+        window.bind('<FocusIn>', activate)
+
+        try:
+            self.replaceDocumentContent(document, parsed_rtf, self.documentContentHash(data), dirty)
+        except (OSError, ValueError, tk.TclError) as exc:
+            self.closeDocument(document.tab_id, force=True)
+            messagebox.showerror('Error Reading Node', f'Could not display note: {exc}', parent=self.window)
+            return None
+        self.activateDocument(document)
+        document.text.mark_set('insert', '1.0')
+        self.updateToolbarStyleFromSelection()
+        document.text.see('1.0')
+        window.deiconify()
+        window.lift()
+        document.text.widget.focus_force()
+        return document
 
     def cancelPendingNodePreview(self):
+        self.node_preview_press = None
         if self.tree_single_click_after_id is not None:
             try:
                 self.window.after_cancel(self.tree_single_click_after_id)
@@ -923,25 +1243,35 @@ class RTFWindow:
             self.tree_single_click_after_id = None
         return None
 
+    def treeNoteAtPointer(self, event):
+        if event.widget is not self.tree.widget:
+            return ''
+        if self.tree.widget.identify_element(event.x, event.y) == 'Treeitem.indicator':
+            return ''
+        return self.tree.identify('item', event.x, event.y)
+
+    def onTreeButtonPress(self, event):
+        self.cancelPendingNodePreview()
+        if self.move_source_node is not None:
+            return self.completeMoveNode(event)
+        node = self.treeNoteAtPointer(event)
+        if node:
+            self.node_preview_press = (event.widget, node)
+        return None
+
     def scheduleNodePreview(self, event):
-        if self.ignore_next_tree_release:
-            self.ignore_next_tree_release = False
+        press = self.node_preview_press
+        self.node_preview_press = None
+        # A menu or dialog can uncover the tree while a button is held.
+        # Preview only after a press and release on the same tree row.
+        if press is None or press != (event.widget, self.treeNoteAtPointer(event)):
             return None
 
-        try:
-            if self.tree.widget.identify_element(event.x, event.y) == 'Treeitem.indicator':
-                return None
-        except tk.TclError:
-            return None
-
-        node = self.tree.identify('item', event.x, event.y)
-        if not node:
-            return None
-
+        _tree, node = press
         self.cancelPendingNodePreview()
         self.tree_single_click_after_id = self.window.after(
             self.TREE_SINGLE_CLICK_DELAY_MS,
-            lambda selected_node=node: self.previewNodeInFirstTab(selected_node),
+            lambda: self.previewNodeInFirstTab(node),
         )
         return None
 
@@ -955,7 +1285,7 @@ class RTFWindow:
         tabs = self.editor_tabs.tabs()
         if not tabs:
             return None
-        first_document = self.open_documents_by_tab.get(tabs[0])
+        first_document = self.open_documents.get(tabs[0])
         if first_document is None:
             return None
         self.activateDocument(first_document)
@@ -978,10 +1308,7 @@ class RTFWindow:
 
     def openNodeFromTreeDoubleClick(self, event):
         self.cancelPendingNodePreview()
-        # The second button release belongs to this double-click and must not
-        # schedule a single-click preview afterward.
-        self.ignore_next_tree_release = True
-        node = self.tree.identify('item', event.x, event.y)
+        node = self.treeNoteAtPointer(event)
         if not node:
             return None
 
@@ -995,8 +1322,11 @@ class RTFWindow:
         )
         return 'break'
 
-    def showTextContextMenu(self, event):
+    def showTextContextMenu(self, event, editor=None):
         """Show editing actions for the document at the pointer position."""
+        document = self.open_documents.get(str(editor))
+        if document is not None and document is not self.active_document:
+            self.activateDocument(document)
         pointer_index = self.text.index(f'@{event.x},{event.y}')
         self.context_table_range = (
             self.repairableTableRangeAtIndex(pointer_index)
@@ -1028,12 +1358,7 @@ class RTFWindow:
         )
         self.text.focus_set()
 
-        try:
-            self.text_context_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.text_context_menu.grab_release()
-
-        return 'break'
+        return self.postContextMenu(self.text_context_menu, event)
 
     def rebuildTextContextMenu(
         self,
@@ -1119,16 +1444,15 @@ class RTFWindow:
         primary = self.primary_accelerator
         alternate = self.alternate_accelerator
 
+        def create_menu(**options):
+            return tk.Menu(menu_bar, tearoff=False, postcommand=self.cancelPendingNodePreview, **options)
+
         if self.is_macos:
-            application_menu = tk.Menu(
-                menu_bar,
-                name='apple',
-                tearoff=False,
-            )
+            application_menu = create_menu(name='apple')
             self.menus['application'] = application_menu
             menu_bar.add_cascade(label='SuperText', menu=application_menu)
 
-        file_menu = tk.Menu(menu_bar, tearoff=False)
+        file_menu = create_menu()
         self.menus['file'] = file_menu
         file_menu.add_command(label='Open Notebook...', command=self.chooseNotebook)
         file_menu.add_command(label='Open Default Notebook', command=self.openDefaultNotebook)
@@ -1150,7 +1474,7 @@ class RTFWindow:
         )
         menu_bar.add_cascade(label='File', menu=file_menu)
 
-        edit_menu = tk.Menu(menu_bar, tearoff=False)
+        edit_menu = create_menu()
         self.menus['edit'] = edit_menu
         edit_menu.add_command(label='Undo', accelerator=f'{primary}+Z', command=self.undoDocument)
         redo_accelerator = f'{primary}+Shift+Z' if self.is_macos else f'{primary}+Y'
@@ -1166,7 +1490,7 @@ class RTFWindow:
         )
         menu_bar.add_cascade(label='Edit', menu=edit_menu)
 
-        view_menu = tk.Menu(menu_bar, tearoff=False)
+        view_menu = create_menu()
         self.menus['view'] = view_menu
         view_menu.add_checkbutton(
             label='Wrap Text',
@@ -1178,9 +1502,12 @@ class RTFWindow:
                                  command=self.toggleColumnEditing)
         menu_bar.add_cascade(label='View', menu=view_menu)
 
-        node_menu = tk.Menu(menu_bar, tearoff=False)
+        node_menu = create_menu()
         self.menus['nodes'] = node_menu
-        node_menu.add_command(label='Update', command=self.populateNodeTree)
+        node_menu.add_command(label='Open Tree in New Tab', command=self.openSelectedTreeTab)
+        node_menu.add_command(label='Close Tree Tab', command=self.closeCurrentTreeTab)
+        node_menu.add_command(label='Open in New Window', command=self.openSelectedNoteInNewWindow)
+        node_menu.add_command(label='Update', command=self.refreshNodeTrees)
         node_menu.add_separator()
         node_menu.add_command(label='Add Root Node', command=self.createRootNode)
         node_menu.add_command(label='Add Child', command=self.createNewNode)
@@ -1203,7 +1530,7 @@ class RTFWindow:
         node_menu.add_command(label='Delete', command=self.deleteNode)
         menu_bar.add_cascade(label='Nodes', menu=node_menu)
 
-        insert_menu = tk.Menu(menu_bar, tearoff=False)
+        insert_menu = create_menu()
         self.menus['insert'] = insert_menu
         insert_menu.add_command(
             label='Hyperlink...',
@@ -1220,15 +1547,20 @@ class RTFWindow:
             label='Horizontal Line',
             command=self.insertHorizontalRule,
         )
+        insert_menu.add_separator()
+        insert_menu.add_command(label='Bulleted List', command=self.toggleBulletedList)
+        insert_menu.add_command(label='Checklist', command=self.toggleChecklist)
+        insert_menu.add_command(label='Toggle Checkbox', accelerator=f'{primary}+Enter',
+                                command=self.toggleChecklistItem)
         menu_bar.add_cascade(label='Insert', menu=insert_menu)
 
-        format_menu = tk.Menu(menu_bar, tearoff=False)
+        format_menu = create_menu()
         self.menus['format'] = format_menu
 
         format_menu.add_command(label='Font Family...', command=self.showFontFamilyDialog)
 
         size_menu = tk.Menu(format_menu, tearoff=False)
-        for size in (6, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72, 96):
+        for size in self.FONT_SIZES:
             size_menu.add_radiobutton(
                 label=str(size),
                 variable=self.font_size_var,
@@ -1240,6 +1572,8 @@ class RTFWindow:
         format_menu.add_cascade(label='Font Size', menu=size_menu)
 
         format_menu.add_command(label='Text Color...', command=self.chooseTextColorForSelection)
+        format_menu.add_command(label='Highlight Color...', command=self.chooseHighlightColorForSelection)
+        format_menu.add_command(label='No Highlight', command=self.clearHighlightForSelection)
         format_menu.add_separator()
         format_menu.add_checkbutton(
             label='Format Painter',
@@ -1275,16 +1609,8 @@ class RTFWindow:
         menu_bar.add_cascade(label='Format', menu=format_menu)
 
         if self.is_macos:
-            window_menu = tk.Menu(
-                menu_bar,
-                name='window',
-                tearoff=False,
-            )
-            help_menu = tk.Menu(
-                menu_bar,
-                name='help',
-                tearoff=False,
-            )
+            window_menu = create_menu(name='window')
+            help_menu = create_menu(name='help')
             self.menus['window'] = window_menu
             self.menus['help'] = help_menu
             menu_bar.add_cascade(label='Window', menu=window_menu)
@@ -1362,7 +1688,7 @@ class RTFWindow:
         if document is None:
             return None
         document.wrap_text = bool(enabled)
-        for copy in self.open_documents_by_tab.values():
+        for copy in self.open_documents.values():
             if document.path and self.normalizedDocumentPath(copy.path) == self.normalizedDocumentPath(document.path):
                 copy.wrap_text = document.wrap_text
                 copy.text.set_wrap(document.wrap_text)
@@ -1423,8 +1749,10 @@ class RTFWindow:
         return self.document_find.step(direction)
 
     def showAsciiBoxDialog(self):
-        if not self.openFile:
+        document = self.active_document
+        if document is None or not document.path:
             return None
+        path = document.path
         dialog = tk.Toplevel(self.window)
         dialog.title('Insert ASCII Text Box')
         dialog.transient(self.window)
@@ -1442,9 +1770,8 @@ class RTFWindow:
             ttk.Spinbox(body, from_=lower, to=upper, textvariable=variable, width=8).grid(row=row, column=1, sticky='w')
         ttk.Label(body, text='Text flows beside the box:').grid(row=4, column=0, sticky='w')
         ttk.Combobox(body, textvariable=side, values=('left', 'right'), state='readonly', width=8).grid(row=4, column=1, sticky='w')
-        document = self.active_document
         def insert():
-            if document.tab_id not in self.open_documents_by_tab:
+            if document.tab_id not in self.open_documents or document.path != path:
                 dialog.destroy()
                 return
             try:
@@ -1918,7 +2245,7 @@ class RTFWindow:
         self.updateNoteOrdering(
             lambda: self.setParentNoteOrder(restored_parent, restored_siblings)
         )
-        self.populateNodeTree()
+        self.refreshNodeTrees()
         self.selectNodePath(restored_path, open_document=False)
         self.startArchiveSearch()
         messagebox.showinfo(
@@ -1933,22 +2260,24 @@ class RTFWindow:
         if normalized_path in ('', '.'):
             return None
 
-        segments = normalized_path.split(os.sep)
+        if not self.pathInTreeView(normalized_path):
+            if not open_document:
+                return None
+            self.selectTreeView(self.all_notes_view)
+
+        scope_parent = os.path.dirname(self.active_tree_view.root_path)
+        segments = (os.path.relpath(normalized_path, scope_parent) if scope_parent else normalized_path).split(os.sep)
         parent = ''
-        accumulated = []
-        for segment in segments:
+        for index, segment in enumerate(segments):
             children = {
                 self.nodeDiskName(child): child
                 for child in self.tree.get_children(parent)
             }
             if segment not in children:
-                parent_path = os.path.join(*accumulated) if accumulated else ''
-                full_parent_path = (
-                    self.resolveNodePath(parent_path)
-                    if parent_path
-                    else self._node_root_path()
-                )
-                self.populateNodeTree(full_parent_path, parent)
+                if parent:
+                    self.populateNodeTree(self.resolveNodePath(self.get_node_path(parent)), parent)
+                else:
+                    self.populateNodeTree()
                 children = {
                     self.nodeDiskName(child): child
                     for child in self.tree.get_children(parent)
@@ -1956,14 +2285,13 @@ class RTFWindow:
             if segment not in children:
                 return None
             parent = children[segment]
-            accumulated.append(segment)
-            if segment != segments[-1]:
+            if index < len(segments) - 1 and not self.tree.item(parent, 'open'):
                 # Loading the whole ancestor branch gives every node at the
                 # next level its child placeholders, not only the node on the
                 # selected path.  Their disclosure arrows are then available
                 # after navigating directly to a search result.
                 self.populateNodeTree(
-                    self.resolveNodePath(os.path.join(*accumulated)),
+                    self.resolveNodePath(self.get_node_path(parent)),
                     parent,
                 )
                 self.tree.item(parent, open=True)
@@ -1983,6 +2311,11 @@ class RTFWindow:
         if open_document:
             self.tryReadShowRTF(None)
         return parent
+
+    def pathInTreeView(self, relative_path):
+        root_path = os.path.normcase(self.active_tree_view.root_path)
+        path = os.path.normcase(relative_path)
+        return not root_path or path == root_path or path.startswith(root_path + os.sep)
     
     def LogWithDateTime(self, *strstolog: object):
         print(datetime.datetime.now(), ':', *strstolog)
@@ -2002,7 +2335,7 @@ class RTFWindow:
         if (
             document is not None
             and isinstance(history_entry, FormattingHistoryEntry)
-            and self.formattingHistoryText() == history_entry.text
+            and self.formattingHistoryDigest() == history_entry.text_digest
         ):
             document.formatting_undo_stack.pop()
             self.restoreFormattingHistoryEntry(history_entry, redo=False)
@@ -2010,7 +2343,7 @@ class RTFWindow:
         elif (
             document is not None
             and isinstance(history_entry, HorizontalRuleHistoryEntry)
-            and self.formattingHistoryText() == history_entry.text_after
+            and self.formattingHistoryDigest() == history_entry.text_after
         ):
             document.formatting_undo_stack.pop()
             self.restoreHorizontalRuleHistoryEntry(history_entry, redo=False)
@@ -2037,7 +2370,7 @@ class RTFWindow:
         if (
             document is not None
             and isinstance(history_entry, FormattingHistoryEntry)
-            and self.formattingHistoryText() == history_entry.text
+            and self.formattingHistoryDigest() == history_entry.text_digest
         ):
             document.formatting_redo_stack.pop()
             self.restoreFormattingHistoryEntry(history_entry, redo=True)
@@ -2045,7 +2378,7 @@ class RTFWindow:
         elif (
             document is not None
             and isinstance(history_entry, HorizontalRuleHistoryEntry)
-            and self.formattingHistoryText() == history_entry.text_before
+            and self.formattingHistoryDigest() == history_entry.text_before
         ):
             document.formatting_redo_stack.pop()
             self.restoreHorizontalRuleHistoryEntry(history_entry, redo=True)
@@ -2115,21 +2448,11 @@ class RTFWindow:
         tk.Button(buttonFrame, text='Apply', command=applyFontFamily).pack(side='right')
         tk.Button(buttonFrame, text='Cancel', command=self.killUIPopup).pack(side='right', padx=(0, 6))
 
-        fontList.bind('<Double-1>', lambda _: applyFontFamily())
+        fontList.bind('<Double-ButtonRelease-1>', lambda _: applyFontFamily())
         fontList.bind('<Return>', lambda _: applyFontFamily())
         fontList.focus_set()
 
         return None
-
-    def getNextTkinterItemId(self):
-        # from 0 to the max item id
-        for i in range(len(self.item_ids)):
-            if self.item_ids[i] != i: # found an open item id
-                self.item_ids.insert(i, i)
-                return f'ITEM_{i}'
-        # this is if a new itemid should be added
-        self.item_ids += [len(self.item_ids)]
-        return f'ITEM_{self.item_ids[-1]}'
 
     def processActionQueueItem(self):
         try:
@@ -2239,7 +2562,7 @@ class RTFWindow:
             return None
 
         self.syncOpenedAttachments()
-        if any(doc.path and doc.text.edit_modified() for doc in self.open_documents_by_tab.values()):
+        if any(doc.path and doc.text.edit_modified() for doc in self.open_documents.values()):
             save_changes = messagebox.askyesnocancel(
                 'Save changes?',
                 'Save changes to open notes before switching notebooks?',
@@ -2253,18 +2576,23 @@ class RTFWindow:
         self.cancelFormatPainter()
         self.cancelMoveNode()
         self.cancelInlineRename()
-        self.ignore_next_tree_release = False
         self.killUIPopup()
         self.closeSearchDialog()
         self.closeArchiveDialog()
         if self.document_find is not None and self.document_find.exists():
             self.document_find.close()
         self.document_find = None
-        for tab_id in self.editor_tabs.tabs():
-            self.closeDocumentTab(tab_id, force=True, create_placeholder=False)
+        for document_id in list(self.open_documents):
+            self.closeDocument(document_id, force=True, create_placeholder=False)
 
         self.setActiveNotebook(directory)
-        self.activateDocument(self.createDocumentTab())
+        self.createDocumentTab(view=self.all_notes_view)
+        self.all_notes_view.needs_refresh = False
+        self.selectTreeView(self.all_notes_view)
+        for view in list(self.tree_views.values()):
+            if view is not self.all_notes_view:
+                self.removeTreeView(view)
+        self.activateMainEditor()
         self.populateNodeTree()
         self.treeOpenClose(None)
         self.tree.widget.xview_moveto(0)
@@ -2402,32 +2730,6 @@ class RTFWindow:
         ]
         return self.orderedNoteNames(parent_path, names)
 
-    def orderedNodeFiles(self, relative_files):
-        """Order a shallow lazy-load batch while inserting parents first."""
-        files_by_parent = {}
-        for relative_file in relative_files:
-            note_path = os.path.splitext(os.path.normpath(relative_file))[0]
-            parent_path = os.path.dirname(note_path)
-            if parent_path == '.':
-                parent_path = ''
-            files_by_parent.setdefault(parent_path, {})[
-                os.path.basename(note_path)
-            ] = relative_file
-
-        ordered_files = []
-        parent_paths = sorted(
-            files_by_parent,
-            key=lambda path: (
-                self.normalizeNoteOrderPath(path).count('/'),
-                self.normalizeNoteOrderPath(path).casefold(),
-            ),
-        )
-        for parent_path in parent_paths:
-            files_by_name = files_by_parent[parent_path]
-            for name in self.orderedNoteNames(parent_path, files_by_name):
-                ordered_files.append(files_by_name[name])
-        return ordered_files
-
     def setParentNoteOrder(self, parent_path, names):
         key = self.normalizeNoteOrderPath(parent_path)
         unique_names = list(dict.fromkeys(names))
@@ -2535,41 +2837,31 @@ class RTFWindow:
         
 
     def getNodePathLength(self, node):
-        split_parts = self.get_node_path(node).split(os.sep)
-        cur_name = split_parts[-1]
-        split_parts = split_parts[:-1]
-        tree_item_padding = (len(split_parts) + 1) * 20 # I use 20 here because tkinter arbitrarily choses that as the padding for the treeview
-        item_width = self.tkinter_font.measure(cur_name) + tree_item_padding + 5 # 5 is to give the scrollbar more breathing room
-        return item_width
+        if not node:
+            return 0
+        depth = 1
+        parent = self.get_node_parent(node)
+        while parent:
+            depth += 1
+            parent = self.get_node_parent(parent)
+        return self.tkinter_font.measure(self.tree.item(node, 'text')) + depth * 20 + 5
     
     def lazyloadNodes(self, event):
-        selected_node = self.selected_node = self.tree.selection()[0] if len(self.tree.selection()) != 0 else ''
-        if len(selected_node) == 0: # if nothing is selected
+        if event is not None and event.widget is not self.tree.widget:
             return None
-
-        path = self.get_node_path(selected_node)
-        newpath = os.path.join(self.nodeDir, path)
-        newpath = os.path.normpath(newpath) + os.sep
-        self.populateNodeTree(newpath, selected_node)
-
-    def get_all_children(self, anode):
-        all_children = self.tree.get_children(anode)
-        for child in all_children:
-            all_children += self.get_all_children(child)
-        
-        return all_children
+        node = self.tree.focus()
+        if node:
+            self.populateNodeTree(self.resolveNodePath(self.get_node_path(node)), node)
 
     # lazy unloading counterpart, for saving memory on large notebooks
     def lazyUnloadNodes(self, event):
-        selected_node = self.selected_node = self.tree.selection()[0] if len(self.tree.selection()) != 0 else ''
-        if len(selected_node) == 0: # if nothing is selected
+        if event is not None and event.widget is not self.tree.widget:
             return None
-        
+        node = self.tree.focus()
+        if not node:
+            return None
         # do the children so dropdown is still there
-        for child in self.tree.get_children(selected_node):
-            children_of_child = self.get_all_children(child)
-            for c in children_of_child:
-                self.item_ids.remove(int(c.split('_')[1]))
+        for child in self.tree.get_children(node):
             self.tree.delete(*self.tree.get_children(child)) # clear tree from unloading node
 
     # go through the entire tree, finding the longest element in it
@@ -2590,6 +2882,8 @@ class RTFWindow:
         return biggest_width
     
     def treeOpenClose(self, event):
+        if event is not None and event.widget is not self.tree.widget:
+            return None
         self.selected_node = self.tree.selection()[0] if len(self.tree.selection()) != 0 else ''
         biggest_node_width = self.visit_whole_tree('')
         # set the treeview tree column to the width of the biggest entry
@@ -2602,6 +2896,7 @@ class RTFWindow:
             "font_family": self.DEFAULT_FONT_FAMILY,
             "font_size": self.DEFAULT_FONT_SIZE,
             "color": self.DEFAULT_TEXT_COLOR,
+            "highlight": None,
             "bold": False,
             "italic": False,
             "underline": False,
@@ -2637,6 +2932,7 @@ class RTFWindow:
             bool(style.get("italic", False)),
             self.normalizeAlignment(style.get("alignment", "left")),
             bool(style.get("underline", False)),
+            self.normalizeColor(style.get("highlight")),
         )
 
     def getStyleTag(self, style):
@@ -2658,6 +2954,7 @@ class RTFWindow:
             "italic": key[4],
             "alignment": key[5],
             "underline": key[6],
+            "highlight": key[7],
         }
 
         font_style_parts = []
@@ -2677,7 +2974,11 @@ class RTFWindow:
             tag_options["foreground"] = key[2]
         if key[6]:
             tag_options["underline"] = True
+        if key[7] is not None:
+            tag_options["background"] = key[7]
         self.text.tag_configure(tag, **tag_options)
+        if key[7] is not None:
+            self.text.widget.tag_raise('sel')
 
         return tag
 
@@ -2731,11 +3032,29 @@ class RTFWindow:
         self.italic_menu_var.set(style["italic"])
         self.underline_menu_var.set(style["underline"])
         self.center_menu_var.set(style["alignment"] == "center")
+        ribbon = self.activeFormattingRibbon()
+        if ribbon is not None:
+            ribbon.set_style(style)
+
+    def activeFormattingRibbon(self):
+        document = self.active_document
+        if document is None:
+            return None
+        if document.window is not None:
+            return document.ribbon
+        if document.tree_view.note_tabs.select() == document.tab_id:
+            return document.tree_view.ribbon
+        return None
+
+    def currentFormattingStyle(self):
+        if self.text.tag_ranges('sel'):
+            return self.getTextStyleAt('sel.first')
+        return self.typing_style
 
     def setTypingStyleProperty(self, property_name, value):
         self.typing_style = {**self.defaultTextStyle(), **self.typing_style}
         self.typing_style[property_name] = value
-        if property_name == "color":
+        if property_name in {"color", "highlight"}:
             self.typing_style[property_name] = self.normalizeColor(value)
         elif property_name == "alignment":
             self.typing_style[property_name] = self.normalizeAlignment(value)
@@ -2950,7 +3269,15 @@ class RTFWindow:
     def insertStyledText(self, index, text, style):
         tag = self.getStyleTag(style)
         if tag is None:
-            self.text.insert(index, text)
+            # Keep Tk's surrounding non-formatting tags, but apply the requested
+            # default style even when inserting inside a formatted run.
+            insertion = self.text.index(index)
+            if self.text.compare(insertion, '==', 'end'):
+                insertion = self.text.index('end-1c')
+            left_tags = self.text.tag_names(f'{insertion}-1c') if insertion != '1.0' else ()
+            inherited_tags = tuple(name for name in self.text.tag_names(insertion)
+                                   if name in left_tags and name not in self.style_tags)
+            self.text.insert(index, text, inherited_tags)
         else:
             self.text.insert(index, text, (tag,))
         self.scheduleCenteredTextLayoutRefresh()
@@ -2989,42 +3316,151 @@ class RTFWindow:
         text = self.typedCharacterFromEvent(event)
         if text is None:
             return None
+        if text == '\n' and not (event.state & 0x0001):
+            if self.continueList() == 'break':
+                return 'break'
 
         return self.insertTypedText(text)
+
+    def listMarkerAt(self, index):
+        """Return the marker position and glyph for a paragraph in a list."""
+        start = self.nextNonPaddingIndex(f'{index} linestart')
+        prefix = self.text.get(start, f'{start}+2c')
+        if prefix in (self.BULLET + ' ', self.UNCHECKED_BOX + ' ', self.CHECKED_BOX + ' '):
+            return start, prefix[0]
+        return start, ''
+
+    def toggleBulletedList(self):
+        return self.toggleList(self.BULLET)
+
+    def toggleChecklist(self):
+        return self.toggleList(self.UNCHECKED_BOX)
+
+    def toggleList(self, marker):
+        """Apply, convert, or remove list markers without rewriting item contents."""
+        if not self.openFile:
+            return None
+        selection = self.selectedTextRange(show_error=False)
+        start, finish = selection or ('insert', 'insert')
+        items = [self.listMarkerAt(line) for line, _end in self.selectionLineRanges(start, finish)]
+        matching = (marker,) if marker == self.BULLET else (self.UNCHECKED_BOX, self.CHECKED_BOX)
+        remove = all(current in matching for _, current in items)
+
+        widget = self.text.widget
+        autoseparators = widget.cget('autoseparators')
+        self.text.edit_separator()
+        widget.configure(autoseparators=False)
+        try:
+            for index, current in items:
+                if remove:
+                    self.text.delete(index, f'{index}+2c')
+                elif current not in matching:
+                    end = f'{index}+2c' if current else index
+                    style = self.typing_style if self.text.compare(index, '==', f'{index} lineend') else self.getTextStyleAt(index)
+                    tag = self.getStyleTag(style)
+                    widget.replace(index, end, marker + ' ', (tag,) if tag else ())
+            if selection is None and not remove and self.text.compare('insert', '<', f'{items[0][0]}+2c'):
+                self.text.mark_set('insert', f'{items[0][0]}+2c')
+        finally:
+            widget.configure(autoseparators=autoseparators)
+            self.text.edit_separator()
+        return self.finishListEdit()
+
+    def continueList(self):
+        if not self.openFile or self.text.tag_ranges('sel'):
+            return None
+        start, marker = self.listMarkerAt('insert')
+        end = f'{start}+2c'
+        if not marker or self.text.compare('insert', '<', end):
+            return None
+
+        self.text.edit_separator()
+        if self.text.compare(end, '==', 'insert lineend'):
+            self.text.delete(start, end)
+        else:
+            next_marker = self.BULLET if marker == self.BULLET else self.UNCHECKED_BOX
+            self.insertStyledText('insert', '\n' + next_marker + ' ', self.typing_style)
+            self.text.see('insert')
+        self.text.edit_separator()
+        return self.finishListEdit()
+
+    def removeListMarkerFromKey(self, event):
+        if not self.openFile or self.text.tag_ranges('sel'):
+            return None
+        start, marker = self.listMarkerAt('insert')
+        end = f'{start}+2c'
+        if not marker or not self.text.compare('insert', '==', end):
+            return None
+        self.text.edit_separator()
+        self.text.delete(start, end)
+        self.text.edit_separator()
+        return self.finishListEdit()
+
+    def toggleChecklistItem(self, event=None, index='insert'):
+        if not self.openFile:
+            return None
+        start, marker = self.listMarkerAt(index)
+        if marker not in (self.UNCHECKED_BOX, self.CHECKED_BOX):
+            return None
+        replacement = self.CHECKED_BOX if marker == self.UNCHECKED_BOX else self.UNCHECKED_BOX
+        tags = tuple(tag for tag in self.text.tag_names(start) if tag != 'sel')
+        self.text.edit_separator()
+        self.text.widget.replace(start, f'{start}+1c', replacement, tags)
+        self.text.edit_separator()
+        return self.finishListEdit()
+
+    def checklistItemAtPoint(self, x, y):
+        start, marker = self.listMarkerAt(f'@{x},{y}')
+        if marker in (self.UNCHECKED_BOX, self.CHECKED_BOX):
+            bounds = self.text.bbox(start)
+            if bounds is not None:
+                left, top, width, height = bounds
+                if left <= x < left + width and top <= y < top + height:
+                    return start
+        return None
+
+    def clickChecklistItem(self, event):
+        if self.text.widget is not event.widget or event.state & 0x0001:
+            return None
+        index = self.checklistItemAtPoint(event.x, event.y)
+        if index is not None:
+            self.text.focus_set()
+            return self.toggleChecklistItem(index=index)
+        return None
+
+    def finishListEdit(self):
+        self.markCurrentDocumentModified()
+        self.updateToolbarStyleFromSelection()
+        self.scheduleCenteredTextLayoutRefresh()
+        self.scheduleTableLayoutRefresh()
+        return 'break'
 
     def removeStyleTags(self, start, finish):
         for tag in list(self.style_tags):
             self.text.tag_remove(tag, start, finish)
 
-    def formattingHistoryText(self) -> str:
-        """Return the text used to order formatting and native undo entries."""
-        return self.text.get('1.0', 'end-1c')
+    def formattingHistoryDigest(self) -> bytes:
+        """Identify the text state without retaining a note copy per undo entry."""
+        text = self.text.get('1.0', 'end-1c')
+        return hashlib.sha256(text.encode('utf-8', errors='surrogatepass')).digest()
 
     def captureStyleRuns(self, start: str, finish: str) -> list[StyleRun]:
         """Capture complete styles in a range as compact, index-based runs."""
         start = self.text.index(start)
         finish = self.text.index(finish)
+        if not self.text.compare(start, '<', finish):
+            return []
+        boundaries = dict.fromkeys(index for _, tag, index in self.text.dump(start, finish, tag=True)
+                                  if tag in self.style_tags and index not in (start, finish))
         runs: list[StyleRun] = []
-        current = start
         run_start = start
-        run_style = None
-        run_key = None
-        while self.text.compare(current, '<', finish):
-            style = self.getTextStyleAt(current)
-            key = self._style_key(style)
-            if run_style is None:
-                run_style = style.copy()
-                run_key = key
-                run_start = current
-            elif key != run_key:
-                runs.append((run_start, current, run_style))
-                run_start = current
-                run_style = style.copy()
-                run_key = key
-            current = self.text.index(f'{current}+1c')
-
-        if run_style is not None:
-            runs.append((run_start, finish, run_style))
+        run_style = self.getTextStyleAt(start)
+        for index in boundaries:
+            style = self.getTextStyleAt(index)
+            if style != run_style:
+                runs.append((run_start, index, run_style))
+                run_start, run_style = index, style
+        runs.append((run_start, finish, run_style))
         return runs
 
     def styleRunsEqual(
@@ -3063,7 +3499,8 @@ class RTFWindow:
             finish=self.text.index(finish),
             before=before,
             after=after,
-            text=self.formattingHistoryText(),
+            text_digest=self.formattingHistoryDigest(),
+            baseline_hash=document.content_hash,
             modified_before=modified_before,
             modified_after=bool(self.text.edit_modified()),
         ))
@@ -3082,11 +3519,14 @@ class RTFWindow:
             if tag is not None:
                 self.text.tag_add(tag, run_start, run_finish)
 
-    def restoreDocumentModifiedState(self, fallback_modified: bool) -> None:
+    def restoreDocumentModifiedState(self, fallback_modified: bool, baseline_hash: str) -> None:
         """Update dirty state after replaying an application-managed edit."""
         modified = fallback_modified
         document = self.active_document
-        if document is not None and document.path and document.content_hash:
+        # Before any intervening save, the recorded flags also work for notes
+        # whose original RTF differs from the editor's normalized serialization.
+        if (document is not None and document.path and document.content_hash
+                and document.content_hash != baseline_hash):
             current_hash = self.documentContentHash(
                 self.convertToRTF('1.0', 'end')
             )
@@ -3108,7 +3548,7 @@ class RTFWindow:
             entry.after if redo else entry.before,
         )
         modified = entry.modified_after if redo else entry.modified_before
-        self.restoreDocumentModifiedState(modified)
+        self.restoreDocumentModifiedState(modified, entry.baseline_hash)
         self.scheduleCenteredTextLayoutRefresh()
         self.scheduleTableLayoutRefresh()
         return None
@@ -3132,17 +3572,9 @@ class RTFWindow:
         start = self.text.index(start)
         finish = self.text.index(finish)
         modified_before = bool(self.text.edit_modified())
-        before = self.captureStyleRuns(start, finish) if record_history else []
-        current = start
-        while self.text.compare(current, '<', finish):
-            next_index = self.text.index(f'{current}+1c')
-            style = self.getTextStyleAt(current)
-            style[property_name] = value
-            self.removeStyleTags(current, next_index)
-            tag = self.getStyleTag(style)
-            if tag is not None:
-                self.text.tag_add(tag, current, next_index)
-            current = next_index
+        before = self.captureStyleRuns(start, finish)
+        updated = [(first, last, {**style, property_name: value}) for first, last, style in before]
+        self.restoreStyleRuns(start, finish, updated)
 
         self.markCurrentDocumentModified()
         if record_history:
@@ -3176,6 +3608,7 @@ class RTFWindow:
         before = self.captureStyleRuns(start, finish)
         normalized_style = {**self.defaultTextStyle(), **style}
         normalized_style["color"] = self.normalizeColor(normalized_style["color"])
+        normalized_style["highlight"] = self.normalizeColor(normalized_style["highlight"])
         normalized_style["alignment"] = self.normalizeAlignment(
             normalized_style["alignment"]
         )
@@ -3429,7 +3862,7 @@ class RTFWindow:
         font_size = simpledialog.askinteger(
             'Font Size',
             'Size:',
-            parent=self.window,
+            parent=self.text.widget.winfo_toplevel(),
             initialvalue=self.font_size_var.get(),
             minvalue=6,
             maxvalue=96,
@@ -3441,20 +3874,25 @@ class RTFWindow:
         return self.applySelectedFontSize()
 
     def chooseTextColorForSelection(self):
-        selected_range = self.selectedTextRange(show_error=False)
-        current_color = self.typing_style["color"]
-        if selected_range is not None:
-            current_color = self.getTextStyleAt(selected_range[0])["color"]
+        return self.chooseStyleColor('color', 'Choose text color')
 
+    def chooseHighlightColorForSelection(self):
+        return self.chooseStyleColor('highlight', 'Choose highlight color', default='#ffff00')
+
+    def clearHighlightForSelection(self):
+        return self.applyStylePropertyToSelection('highlight', None)
+
+    def chooseStyleColor(self, property_name, title, default=None):
+        current_color = self.currentFormattingStyle().get(property_name) or default
         selected_color = colorchooser.askcolor(
             color=current_color,
-            parent=self.window,
-            title='Choose text color',
+            parent=self.text.widget.winfo_toplevel(),
+            title=title,
         )
         if selected_color[1] is None:
             return None
 
-        return self.applyStylePropertyToSelection("color", selected_color[1])
+        return self.applyStylePropertyToSelection(property_name, selected_color[1])
 
     def availableNodePaths(self):
         """Return every note path without depending on lazy tree expansion."""
@@ -3602,6 +4040,9 @@ class RTFWindow:
     def activateHyperlink(self, kind, target):
         if kind == 'node':
             relative_path = os.path.normpath(target.replace('/', os.sep))
+            if self.active_document is not None and self.active_document.window is not None:
+                self.openNoteInNewWindow(relative_path)
+                return 'break'
             if self.selectNodePath(relative_path) is None:
                 messagebox.showerror(
                     'Note not found',
@@ -3771,7 +4212,7 @@ class RTFWindow:
 
     def insertSpecialCharacter(self, character):
         """Insert one Unicode character using the active typing style."""
-        if not character:
+        if not character or self.text.widget.cget('state') == 'disabled':
             return None
 
         self.text.edit_separator()
@@ -3783,7 +4224,32 @@ class RTFWindow:
         self.text.focus_set()
         self.markCurrentDocumentModified()
         self.updateToolbarStyleFromSelection()
+        self.rememberSpecialCharacter(character)
         return 'break'
+
+    def recentSpecialCharacters(self):
+        raw = self.config_dict.get('symbol_picker', 'recent', fallback='[]')
+        try:
+            entries = json.loads(raw)
+        except ValueError:
+            return []
+        if not isinstance(entries, list):
+            return []
+        return list(dict.fromkeys(
+            entry for entry in entries
+            if isinstance(entry, str) and len(entry) == 1 and entry.isprintable() and not entry.isspace()
+        ))[:RECENT_SYMBOL_LIMIT]
+
+    def rememberSpecialCharacter(self, character):
+        recent = [symbol for symbol in self.recentSpecialCharacters() if symbol != character]
+        recent.insert(0, character)
+        if not self.config_dict.has_section('symbol_picker'):
+            self.config_dict.add_section('symbol_picker')
+        self.config_dict.set('symbol_picker', 'recent', json.dumps(recent[:RECENT_SYMBOL_LIMIT]))
+        try:
+            self.writeConfig()
+        except OSError as exc:
+            self.LogWithDateTime('Could not save recent symbols:', exc)
 
     def showInsertSpecialCharacterDialog(self, event=None):
         """Show a categorized character palette for insertion into the note."""
@@ -3791,18 +4257,21 @@ class RTFWindow:
             self.UI_popup.lift()
             return 'break' if event is not None else None
 
-        self.UI_popup = (special_win := tk.Toplevel(self.window))
+        self.cancelPendingNodePreview()
+        owner = self.text.widget.winfo_toplevel()
+        self.UI_popup = (special_win := tk.Toplevel(owner))
+        special_win.withdraw()
         special_win.title('Insert Special Character')
         special_win.geometry('650x500')
         special_win.minsize(480, 380)
-        special_win.transient(self.window)
+        special_win.transient(owner)
         special_win.wm_protocol('WM_DELETE_WINDOW', self.killUIPopup)
         special_win.grid_rowconfigure(0, weight=1)
         special_win.grid_columnconfigure(0, weight=1)
 
         content = ttk.Frame(special_win, padding=12)
         content.grid(row=0, column=0, sticky='nsew')
-        content.grid_rowconfigure(1, weight=1)
+        content.grid_rowconfigure(2, weight=1)
         content.grid_columnconfigure(0, weight=1)
 
         category_names = [name for name, _characters in SPECIAL_CHARACTER_GROUPS]
@@ -3823,11 +4292,12 @@ class RTFWindow:
             textvariable=category_var,
             values=category_names,
             state='readonly',
+            exportselection=False,
         )
         category_combo.grid(row=0, column=1, sticky='ew')
 
         palette = ttk.Frame(content)
-        palette.grid(row=1, column=0, sticky='nsew')
+        palette.grid(row=2, column=0, sticky='nsew')
         palette.grid_rowconfigure(0, weight=1)
         palette.grid_columnconfigure(0, weight=1)
         character_canvas = tk.Canvas(
@@ -3868,7 +4338,7 @@ class RTFWindow:
         selected_character = tk.StringVar(value='')
         character_detail = tk.StringVar(value='Select a character to see its name.')
         detail_row = ttk.Frame(content, padding=(0, 10, 0, 4))
-        detail_row.grid(row=2, column=0, sticky='ew')
+        detail_row.grid(row=3, column=0, sticky='ew')
         detail_row.grid_columnconfigure(1, weight=1)
         ttk.Label(
             detail_row,
@@ -3888,18 +4358,19 @@ class RTFWindow:
         ).grid(row=1, column=1, sticky='w')
 
         character_buttons = []
-        selected_button = [None]
+        selected_button = None
 
         def select_character(character, button):
+            nonlocal selected_button
             selected_character.set(character)
             code_point = f'U+{ord(character):04X}'
             character_detail.set(
                 f'{code_point}  {unicodedata.name(character, "Unnamed character")}'
             )
-            if selected_button[0] is not None:
-                selected_button[0].configure(relief='raised')
+            if selected_button is not None:
+                selected_button.configure(relief='raised')
             button.configure(relief='sunken')
-            selected_button[0] = button
+            selected_button = button
 
         def insert_selected():
             character = selected_character.get()
@@ -3914,24 +4385,16 @@ class RTFWindow:
             select_character(character, button)
             return insert_selected()
 
-        def rebuild_palette(_event=None):
-            for button in character_buttons:
-                button.destroy()
-            character_buttons.clear()
-            selected_button[0] = None
-            selected_character.set('')
-            character_detail.set('Select a character to see its name.')
-
+        def character_grid(parent, characters, width):
             columns = 12
             for column in range(columns):
-                character_frame.grid_columnconfigure(column, weight=1)
-            for position, character in enumerate(
-                characters_by_category[category_var.get()]
-            ):
+                parent.grid_columnconfigure(column, weight=1, uniform='character')
+            buttons = []
+            for position, character in enumerate(characters):
                 button = tk.Button(
-                    character_frame,
+                    parent,
                     text=character,
-                    width=3,
+                    width=width,
                     height=1,
                     font=(self.DEFAULT_FONT_FAMILY, 16),
                 )
@@ -3942,7 +4405,7 @@ class RTFWindow:
                     ),
                 )
                 button.bind(
-                    '<Double-Button-1>',
+                    '<Double-ButtonRelease-1>',
                     lambda _double_event, value=character, own_button=button:
                         insert_from_double_click(value, own_button),
                 )
@@ -3953,18 +4416,36 @@ class RTFWindow:
                     padx=2,
                     pady=2,
                 )
-                character_buttons.append(button)
+                buttons.append(button)
+            return buttons
+
+        def rebuild_palette(_event=None):
+            nonlocal selected_button
+            if selected_button is not None:
+                selected_button.configure(relief='raised')
+                selected_button = None
+            for button in character_buttons:
+                button.destroy()
+
+            characters = characters_by_category[category_var.get()]
+            character_buttons[:] = character_grid(character_frame, characters, width=3)
 
             character_canvas.yview_moveto(0)
-            if character_buttons:
-                first_character = characters_by_category[category_var.get()][0]
-                select_character(first_character, character_buttons[0])
-            return None
+            select_character(characters[0], character_buttons[0])
 
         category_combo.bind('<<ComboboxSelected>>', rebuild_palette)
 
+        recent = self.recentSpecialCharacters()
+        if recent:
+            recent_frame = ttk.Frame(content, name='recent_symbols')
+            recent_frame.grid(row=1, column=0, sticky='ew', pady=(0, 8))
+            ttk.Label(recent_frame, text='Recent symbols').pack(anchor='w', pady=(0, 2))
+            recent_grid = ttk.Frame(recent_frame)
+            recent_grid.pack(fill='x')
+            character_grid(recent_grid, recent, width=2)
+
         button_row = ttk.Frame(content)
-        button_row.grid(row=3, column=0, sticky='e', pady=(8, 0))
+        button_row.grid(row=4, column=0, sticky='e', pady=(8, 0))
         ttk.Button(
             button_row,
             text='Cancel',
@@ -3976,10 +4457,21 @@ class RTFWindow:
             command=insert_selected,
         ).pack(side='right', padx=(0, 8))
 
-        special_win.bind('<Escape>', lambda _event: self.killUIPopup())
+        def grab_picker(map_event):
+            if map_event.widget is special_win:
+                special_win.grab_set()
+                category_combo.focus_set()
+
+        special_win.bind('<Map>', grab_picker)
+        def clear_picker(destroy_event):
+            if destroy_event.widget is special_win and self.UI_popup is special_win:
+                self.UI_popup = None
+
+        special_win.bind('<Destroy>', clear_picker)
+        special_win.bind('<Escape>', lambda _event: self.killUIPopup() or 'break')
         special_win.bind('<Return>', lambda _event: insert_selected())
         rebuild_palette()
-        category_combo.focus_set()
+        special_win.deiconify()
         return 'break' if event is not None else special_win
 
     def showInsertTableDialog(self):
@@ -4706,6 +5198,8 @@ class RTFWindow:
         separator_cells = self.tableRowCells(separator_line)
         if not self.isTableSeparatorCells(separator_cells):
             return None
+        if self.text.dump(f'{separator_line}.0', f'{separator_line}.end', window=True, image=True):
+            return None
 
         column_count = len(separator_cells)
         column_widths = [3] * column_count
@@ -4744,6 +5238,7 @@ class RTFWindow:
             line_end,
             tag=True,
             text=True,
+            window=True,
         ):
             if token_type == 'tagon':
                 if token_value not in active_tags:
@@ -4752,6 +5247,10 @@ class RTFWindow:
             if token_type == 'tagoff':
                 if token_value in active_tags:
                     active_tags.remove(token_value)
+                continue
+            if token_type == 'window' and token_value in self.embedded_files:
+                # The requested size works for attachments outside the viewport too.
+                widths[-1] += self.embedded_files[token_value]['widget'].winfo_reqwidth()
                 continue
             if token_type != 'text':
                 continue
@@ -5019,6 +5518,8 @@ class RTFWindow:
             label,
             lambda event, name=embedded_name: self.showEmbeddedFileMenu(event, name),
         )
+        self.markCurrentDocumentModified()
+        self.scheduleTableLayoutRefresh()
         return embedded_name
 
     def createHorizontalRule(self, index):
@@ -5060,7 +5561,7 @@ class RTFWindow:
 
     def beforeDocumentTextDelete(self, editor, start, finish):
         """Capture horizontal rules before a Text.delete call destroys them."""
-        document = self.open_documents_by_tab.get(str(editor))
+        document = self.open_documents.get(str(editor))
         if (
             document is None
             or document is not self.active_document
@@ -5082,7 +5583,7 @@ class RTFWindow:
         return (
             document,
             rules,
-            self.formattingHistoryText(),
+            self.formattingHistoryDigest(),
             bool(editor.edit_modified()),
         )
 
@@ -5114,7 +5615,8 @@ class RTFWindow:
         document.formatting_undo_stack.append(HorizontalRuleHistoryEntry(
             rule_indices=deleted_rule_indices,
             text_before=text_before,
-            text_after=self.formattingHistoryText(),
+            text_after=self.formattingHistoryDigest(),
+            baseline_hash=document.content_hash,
             modified_before=modified_before,
             modified_after=bool(self.text.edit_modified()),
         ))
@@ -5163,7 +5665,7 @@ class RTFWindow:
 
         modified = entry.modified_after if redo else entry.modified_before
         self.refreshHorizontalRuleLayout()
-        self.restoreDocumentModifiedState(modified)
+        self.restoreDocumentModifiedState(modified, entry.baseline_hash)
         self.scheduleToolbarStyleUpdate()
         self.scheduleCenteredTextLayoutRefresh()
         self.scheduleTableLayoutRefresh()
@@ -5272,11 +5774,7 @@ class RTFWindow:
             label='Calculate SHA-1 hash',
             command=lambda: self.calculateEmbeddedFileSha1(embedded_name),
         )
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
-        return 'break'
+        return self.postContextMenu(menu, event)
 
     def calculateEmbeddedFileSha1(self, embedded_name):
         """Calculate and display the SHA-1 digest of an embedded attachment."""
@@ -5390,7 +5888,7 @@ class RTFWindow:
         return 'break'
 
     def syncOpenedAttachments(self):
-        for document in list(self.open_documents_by_tab.values()):
+        for document in list(self.open_documents.values()):
             live_windows = set(document.text.widget.window_names())
             for name in set(document.embedded_files) - live_windows:
                 document.embedded_files.pop(name)['widget'].destroy()
@@ -5449,10 +5947,7 @@ class RTFWindow:
 
     def embeddedImageAtPoint(self, x, y):
         """Return the embedded image whose displayed bounds contain a point."""
-        for token_type, token_value, token_index in self.text.dump('1.0', 'end'):
-            if token_type != 'image':
-                continue
-
+        for _, token_value, token_index in self.text.dump('1.0', 'end', image=True):
             bbox = self.text.bbox(token_index)
             if bbox is None:
                 continue
@@ -5561,10 +6056,7 @@ class RTFWindow:
         return None
 
     def imageResizeHitAtPoint(self, x, y):
-        for token_type, token_value, token_index in self.text.dump('1.0', 'end'):
-            if token_type != 'image':
-                continue
-
+        for _, token_value, token_index in self.text.dump('1.0', 'end', image=True):
             bbox = self.text.bbox(token_index)
             if bbox is None:
                 continue
@@ -5630,7 +6122,7 @@ class RTFWindow:
             pointer_index = self.text.index(f'@{event.x},{event.y}')
             cursor = (
                 self.HYPERLINK_CURSOR
-                if self.hyperlinkTagAt(pointer_index)
+                if self.hyperlinkTagAt(pointer_index) or self.checklistItemAtPoint(event.x, event.y)
                 else self.TEXT_CURSOR
             )
         self.configureTextCursor(cursor)
@@ -5779,12 +6271,11 @@ class RTFWindow:
             style["underline"] = underline_match.group(1) not in {"0", "none"}
             return style
 
-        color_match = re.fullmatch(r'cf(\d+)', command)
+        color_match = re.fullmatch(r'(cf|highlight)(\d+)', command)
         if color_match:
-            style["color"] = self.color_table.get(
-                int(color_match.group(1)),
-                self.DEFAULT_TEXT_COLOR,
-            )
+            control_word, index = color_match.groups()
+            property_name = 'color' if control_word == 'cf' else 'highlight'
+            style[property_name] = self.color_table.get(int(index))
             return style
 
         font_match = re.fullmatch(r'f(\d+)', command)
@@ -5981,6 +6472,31 @@ class RTFWindow:
             return self.writeCurrentDocument(show_confirmation=False)
         return True
 
+    def readNoteFile(self, path):
+        try:
+            try:
+                with open(path, 'r', encoding='utf-8') as fi:
+                    return fi.read()
+            except UnicodeDecodeError:
+                with open(path, 'r') as fi:
+                    return fi.read()
+        except (OSError, UnicodeError) as exc:
+            messagebox.showerror('Error Reading Node', f'Could not read node file: {exc}', parent=self.window)
+            return None
+
+    def parseNoteForOpening(self, data):
+        try:
+            rt = RTFParser(data).parseme()
+            self.validateRTFObjects(rt)
+        except RTFParseError as exc:
+            messagebox.showerror('Error Reading Node', f'Could not parse node RTF: {exc}', parent=self.window)
+            return None
+
+        if not self.isSupportedRTF(rt):
+            messagebox.showerror('Error Reading Node', 'Unsupported RTF header', parent=self.window)
+            return None
+        return rt
+
     def tryReadShowRTF(
         self,
         event,
@@ -5997,7 +6513,8 @@ class RTFWindow:
         
         if sel_path == '':
             return None
-        
+
+        self.activateMainEditor()
         node_path = self.resolveNodePath(sel_path) + '.rtf'
         normalized_path = self.normalizedDocumentPath(node_path)
         active_document_matches = (
@@ -6013,39 +6530,19 @@ class RTFWindow:
             return open_document
 
         cloned_modified_document = False
-        active_document = self.active_document
-        active_document_matches = (
-            force_new_tab
-            and active_document is not None
-            and self.normalizedDocumentPath(active_document.path) == normalized_path
-        )
-        if active_document_matches and active_document is not None:
-            self.captureActiveDocumentState()
-            data = self.convertToRTF('1.0', 'end')
-            cloned_modified_document = active_document.dirty
-            active_document.content_hash = self.documentContentHash(data)
+        source = self.active_document if active_document_matches else self.findOpenDocument(normalized_path)
+        if source is not None:
+            snapshot = self.snapshotOpenDocument(source)
+            if snapshot is None:
+                return None
+            data, cloned_modified_document = snapshot
         else:
-            try:
-                with open(node_path, 'r', encoding='utf-8') as fi:
-                    data = fi.read()
-            except UnicodeDecodeError:
-                with open(node_path, 'r') as fi:
-                    data = fi.read()
-            except OSError as exc:
-                messagebox.showerror('Error Reading Node', f'Could not read node file: {exc}')
+            data = self.readNoteFile(node_path)
+            if data is None:
                 return None
 
-        # parse the RTF using the RTF parser
-        try:
-            rt = RTFParser(data).parseme()
-            self.validateRTFObjects(rt)
-        except RTFParseError as exc:
-            messagebox.showerror('Error Reading Node', f'Could not parse node RTF: {exc}')
-            return None
-
-        # verify the header matches the expected for an RTF that this program can read
-        if not self.isSupportedRTF(rt):
-            messagebox.showerror('Error Reading Node', 'Unsupported RTF header')
+        rt = self.parseNoteForOpening(data)
+        if rt is None:
             return None
 
         document = self.active_document
@@ -6085,6 +6582,7 @@ class RTFWindow:
             self.text.edit_modified(False)
             document.dirty = False
             document.content_hash = self.documentContentHash(data)
+            self.updateToolbarStyleFromSelection()
             self.captureActiveDocumentState()
             self.updateDocumentTabTitle(document)
         finally:
@@ -6097,6 +6595,11 @@ class RTFWindow:
             self.updateDocumentTabTitle(document)
 
         return document
+
+    def findOpenDocument(self, normalized_path):
+        copies = [doc for doc in self.open_documents.values()
+                  if self.normalizedDocumentPath(doc.path) == normalized_path]
+        return next((doc for doc in copies if doc.text.edit_modified()), None) or next(iter(copies), None)
 
     def isSupportedRTF(self, rt):
         if len(rt) < 3:
@@ -6174,6 +6677,10 @@ class RTFWindow:
         color_id = self.assignRTFColorId(color_ids, style["color"])
         if color_id != 0:
             commands.append(rf'\cf{color_id}')
+
+        highlight_id = self.assignRTFColorId(color_ids, style["highlight"])
+        if highlight_id != 0:
+            commands.append(rf'\highlight{highlight_id}')
 
         if style["bold"]:
             commands.append(r'\b')
@@ -6471,12 +6978,13 @@ class RTFWindow:
             messagebox.showerror(title='No open files to save', message='No open files to save')
             return False
 
+        parent = (self.active_document.window if self.active_document is not None else None) or self.window
         self.syncOpenedAttachments()
         try:
             data = self.convertToRTF('1.0', 'end')
             atomic_write(self.openFile, data.encode('utf-8'))
         except (OSError, ValueError) as exc:
-            messagebox.showerror('Error Saving Note', f'Could not save note: {exc}')
+            messagebox.showerror('Error Saving Note', f'Could not save note: {exc}', parent=parent)
             return False
         try:
             self.search_index.update_file(self.openFile)
@@ -6496,7 +7004,7 @@ class RTFWindow:
                 dirty=False,
             )
         if show_confirmation:
-            messagebox.showinfo(title='Saved file', message='Saved file')
+            messagebox.showinfo(title='Saved file', message='Saved file', parent=parent)
         return True
 
     def saveRTF(self):
@@ -6516,7 +7024,7 @@ class RTFWindow:
         normalized_path = self.normalizedDocumentPath(document.path)
         copies = [
             candidate
-            for candidate in self.open_documents_by_tab.values()
+            for candidate in self.open_documents.values()
             if self.normalizedDocumentPath(candidate.path) == normalized_path
         ]
         has_unsaved_changes = any(
@@ -6560,21 +7068,21 @@ class RTFWindow:
         document.text.focus_set()
         return 'break'
 
-    def saveModifiedDocuments(self):
+    def saveModifiedDocuments(self, documents=None):
         self.syncOpenedAttachments()
         original_document = self.active_document
         saved_count = 0
         try:
-            for document in self.open_documents_by_tab.values():
+            for document in self.open_documents.values() if documents is None else documents:
                 if not document.path or not document.text.edit_modified():
                     continue
-                self.activateDocument(document)
+                self.activateDocument(document, select_tab=False)
                 if not self.writeCurrentDocument(show_confirmation=False):
                     return None
                 saved_count += 1
         finally:
             if original_document is not None:
-                self.activateDocument(original_document)
+                self.activateDocument(original_document, select_tab=False)
         return saved_count
 
     def saveAllTabs(self, event=None):
@@ -6608,6 +7116,7 @@ class RTFWindow:
         self.tree.focus(item=node)
         self.tree.see(node)
         self.selected_node = node
+        self.invalidateOtherTrees()
         return 'break'
 
     def moveSelectedNodeUp(self, event=None):
@@ -6618,12 +7127,15 @@ class RTFWindow:
     
     def createRootNode(self):
         """Create a node at the top level regardless of the current selection."""
+        self.selectTreeView(self.all_notes_view)
         return self.createNewNode(parent_node='')
 
     def createNewNode(self, parent_node=None):
         """Create a node beneath the selected node or an explicit parent."""
         sel = self.selected_node if parent_node is None else parent_node
         if not sel:
+            if self.active_tree_view.root_path:
+                return None
             sel = ''
 
         new_node_index = len(self.tree.get_children(sel))
@@ -6649,9 +7161,9 @@ class RTFWindow:
             'end',
             text=newNodeName,
             values=('',),
-            iid=self.getNextTkinterItemId(),
         )
         self.persistSiblingOrder(sel)
+        self.invalidateOtherTrees()
         return new_node
 
     def documentIsUnderNodePath(self, document_path, node_path):
@@ -6665,16 +7177,10 @@ class RTFWindow:
             return False
 
     def closeDocumentsUnderNodePath(self, node_path, force=True):
-        for tab_id, document in list(self.open_documents_by_tab.items()):
+        for document_id, document in list(self.open_documents.items()):
             if document.path and self.documentIsUnderNodePath(document.path, node_path):
-                if not self.closeDocumentTab(
-                    tab_id,
-                    force=force,
-                    create_placeholder=False,
-                ):
+                if not self.closeDocument(document_id, force=force):
                     return False
-        if not self.editor_tabs.tabs():
-            self.activateDocument(self.createDocumentTab())
         return True
 
     def remapOpenDocumentPaths(self, old_node_path, new_node_path):
@@ -6693,7 +7199,7 @@ class RTFWindow:
                 'document_wrapping', self.notebookPreferenceOption('documents'), json.dumps(self.wrap_preferences),
             )
 
-        for document in list(self.open_documents_by_tab.values()):
+        for document in list(self.open_documents.values()):
             if not document.path:
                 continue
             normalized_path = self.normalizedDocumentPath(document.path)
@@ -6714,11 +7220,13 @@ class RTFWindow:
                     os.path.relpath(document.path, old_node_path),
                 )
 
-            self.unregisterOpenDocumentPath(document)
+            if document.window is None:
+                self.unregisterOpenDocumentPath(document)
             document.path = os.path.normpath(new_document_path)
             relative_file = os.path.relpath(document.path, self._node_root_path())
             document.relative_path = os.path.splitext(relative_file)[0]
-            self.registerOpenDocumentPath(document)
+            if document.window is None:
+                self.registerOpenDocumentPath(document)
             self.updateDocumentTabTitle(document)
             if document is self.active_document:
                 self.openFile = document.path
@@ -6736,7 +7244,7 @@ class RTFWindow:
         ):
             return None
 
-        # Closing affected tabs gives each unsaved document its normal
+        # Closing affected editors gives each unsaved document its normal
         # save/discard/cancel prompt before any on-disk files are moved.
         if not self.closeDocumentsUnderNodePath(node_path, force=False):
             return None
@@ -6749,7 +7257,7 @@ class RTFWindow:
         # Keep descendant order metadata so restoring the archive also restores
         # the ordering within its subtree.
         self.removeNodeFromOrdering(relative_path, keep_descendants=True)
-        self.populateNodeTree()
+        self.refreshNodeTrees()
         messagebox.showinfo(
             'Notes archived',
             (
@@ -6769,17 +7277,11 @@ class RTFWindow:
         result = messagebox.askquestion('Delete', f'Are you sure you want to delete {self.tree.item(parent)["text"]}?')
         
         if result == 'yes':
-            children_of_child = self.get_all_children(parent)
-            for c in children_of_child:
-                self.item_ids.remove(int(c.split('_')[1]))
-            self.item_ids.remove(int(parent.split('_')[1]))
-            self.tree.delete(*self.tree.get_children(parent))
-            self.tree.delete(parent)
-            
             shutil.rmtree(path)
             os.remove(path + '.rtf')
             self.removeNodeFromOrdering(relative_path)
             self.closeDocumentsUnderNodePath(path)
+            self.refreshNodeTrees()
         else:
             pass
     
@@ -6815,11 +7317,7 @@ class RTFWindow:
         shutil.move(old_path_withnodedir + '.rtf', newpath + '.rtf')
         self.remapOpenDocumentPaths(old_path_withnodedir, newpath)
         
-        old_parent_path = os.path.dirname(os.path.normpath(old_path))
         relative_newpath = os.path.relpath(newpath, self._node_root_path())
-        new_parent_path = os.path.dirname(relative_newpath)
-        if new_parent_path == '.':
-            new_parent_path = ''
 
         self.remapNodeOrdering(
             old_path,
@@ -6828,22 +7326,15 @@ class RTFWindow:
             new_sibling_names,
         )
 
-        def refresh_parent(parent_path):
-            parent_node = self.find_self(parent_path) if parent_path else ''
-            parent_fullpath = self.resolveNodePath(parent_path) if parent_path else self._node_root_path()
-            self.populateNodeTree(parent_fullpath, parent_node)
-
-        refresh_parent(old_parent_path)
-        if old_parent_path != new_parent_path:
-            refresh_parent(new_parent_path)
-
-        node = self.find_self(relative_newpath)
-        self.tree.selection_set(node)
-        self.tree.focus(item=node)
-        self.selected_node = node
-        node_pointer = node
-        while (node_pointer := self.get_node_parent(node_pointer)) != '':
-            self.tree.item(node_pointer, open=True)
+        old_root = self.normalizedDocumentPath(old_path_withnodedir)
+        for view in self.tree_views.values():
+            root = self.resolveNodePath(view.root_path)
+            if view.root_path and os.path.commonpath([self.normalizedDocumentPath(root), old_root]) == old_root:
+                suffix = os.path.relpath(root, old_path_withnodedir)
+                view.root_path = os.path.normpath(os.path.join(relative_newpath, suffix))
+                self.tree_tabs.tab(view.pane, text=self.treeViewTitle(view))
+        self.refreshNodeTrees()
+        self.selectNodePath(relative_newpath, open_document=False)
 
     def duplicateNode(self):
         """Copy the selected node subtree and prompt for the copy's name."""
@@ -6885,19 +7376,12 @@ class RTFWindow:
             messagebox.showerror('Error Duplicating Node', str(exc))
             return None
 
-        parent_node = self.get_node_parent(node)
-        parent_path = (
-            self.resolveNodePath(parent_relative_path)
-            if parent_relative_path
-            else self._node_root_path()
-        )
-        self.populateNodeTree(parent_path, parent_node)
-        self.persistSiblingOrder(parent_node)
-
-        duplicate_node = self.find_self(duplicate_relative_path)
-        self.tree.selection_set(duplicate_node)
-        self.tree.focus(item=duplicate_node)
-        self.selected_node = duplicate_node
+        siblings = self.noteNamesOnDisk(parent_relative_path)
+        self.updateNoteOrdering(lambda: self.setParentNoteOrder(parent_relative_path, siblings))
+        self.refreshNodeTrees()
+        if not self.pathInTreeView(duplicate_relative_path):
+            self.selectTreeView(self.all_notes_view)
+        self.selectNodePath(duplicate_relative_path, open_document=False)
         self.renameNode()
         return 'break'
 
@@ -6916,7 +7400,7 @@ class RTFWindow:
         node = self.selected_node
         if not node:
             return None
-        if not self.get_node_parent(node):
+        if not os.path.dirname(self.get_node_path(node)):
             return 'break'
 
         self.cancelMoveNode()
@@ -6947,7 +7431,6 @@ class RTFWindow:
         source = self.move_source_node
         if source is None:
             return None
-        self.ignore_next_tree_release = True
 
         destination = self.tree.identify('item', event.x, event.y)
         if not destination:
@@ -7153,32 +7636,17 @@ class RTFWindow:
     
     # find the node with the path specified
     def find_self(self, file):
-        # path portion
-        segments = file.split(os.sep)
-        
-        if len(segments) == 0:
+        if not file:
             return ''
-        
-        filename = os.path.basename(file)[:-4]
-        
-        children = {self.nodeDiskName(x): x for x in self.tree.get_children()}
+        scope_parent = os.path.dirname(self.active_tree_view.root_path)
+        path = os.path.relpath(file, scope_parent) if scope_parent else file
         parent = ''
-        
-        for s in segments:
-            parent = (children := children[s])
-            children = {self.nodeDiskName(x): x for x in self.tree.get_children(children)}
-        
+        for segment in path.split(os.sep):
+            children = {self.nodeDiskName(node): node for node in self.tree.get_children(parent)}
+            parent = children.get(segment)
+            if parent is None:
+                return ''
         return parent
-    
-    # find the parent of a file relative to the node tree
-    # return '' if no parent
-    def find_parent(self, file):
-        # path portion
-        segments = file.split(os.sep)[0:-1]
-        if len(segments) == 0:
-            return ''
-        
-        return self.find_self(os.sep.join(segments))
     
     # get the parent of a node in a node tree
     # node->node
@@ -7199,48 +7667,74 @@ class RTFWindow:
             upper_node = self.nodeDiskName(node)
             basepath = upper_node + os.sep + basepath
         
-        return basepath
-    
-    # new lazy-loading node tree population
-    # go 1 extra step to stop false-nodes being shown
-    def populateNodeTree(self, startPath='', currentNode=None):
-        if startPath == '':
-            self.tkintertree_itemid = 0 # reset the tkinter tree item id counter
-            startPath = self.nodeDir
-        
-        # always clear item ids when deleting nodes
-        children_of_child = self.get_all_children(currentNode)
-        for c in children_of_child:
-            self.item_ids.remove(int(c.split('_')[1]))
+        return os.path.join(os.path.dirname(self.active_tree_view.root_path), basepath)
 
-        self.tree.delete(*self.tree.get_children(currentNode)) # clear current tree
-        files = glob.glob(os.path.join(glob.escape(startPath), '*.rtf'))
-        files_second_level = [
-            child
-            for path in files
-            for child in glob.glob(os.path.join(glob.escape(os.path.splitext(path)[0]), '*.rtf'))
-        ]
-        files = files + files_second_level
-        
-        files = [os.path.relpath(os.path.abspath(os.path.normpath(x)), self._node_root_path()) for x in files]
-        files = self.orderedNodeFiles(files)
-        
-        old_tree_len = len(self.tree.get_children())
-        for fi in files:
-            self.tree.insert(
-                self.find_parent(fi),
-                'end',
-                text=decode_filename(os.path.basename(fi)[:-4]),
-                values=(os.path.basename(fi)[:-4],),
-                iid=self.getNextTkinterItemId(),
-            )
-        
-        if old_tree_len == 0 and len(self.tree.get_children()) > 0:
+    def populateNodeTree(self, startPath='', currentNode=None):
+        """Load two levels so collapsed nodes have the right disclosure arrows."""
+        def insert(parent, name):
+            return self.tree.insert(parent, 'end', text=decode_filename(name), values=(name,))
+
+        parent = currentNode or ''
+        root_path = self.active_tree_view.root_path
+        self.tree.delete(*self.tree.get_children(parent))
+        if not parent and root_path:
+            if os.path.isfile(self.resolveNodePath(root_path) + '.rtf'):
+                branch = insert('', os.path.basename(root_path))
+                self.populateNodeTree(self.resolveNodePath(root_path), branch)
+                self.tree.item(branch, open=True)
+        else:
+            parent_path = os.path.relpath(startPath, self._node_root_path()) if startPath else ''
+            if parent_path == '.':
+                parent_path = ''
+            for name in self.noteNamesOnDisk(parent_path):
+                node = insert(parent, name)
+                for child in self.noteNamesOnDisk(os.path.join(parent_path, name)):
+                    insert(node, child)
+
+        if not parent and self.tree.get_children():
             self.selected_node = self.tree.get_children()[0]
-            self.tree.selection_set(self.selected_node) # default select first thing in tree
-            self.tree.focus(item=self.selected_node) # focus as well
-        elif not self.tree.get_children():
+            self.tree.selection_set(self.selected_node)
+            self.tree.focus(item=self.selected_node)
+        elif not parent:
             self.selected_node = ''
+
+    def invalidateOtherTrees(self):
+        for view in self.tree_views.values():
+            if view is not self.active_tree_view:
+                view.needs_refresh = True
+
+    def refreshNodeTrees(self):
+        self.invalidateOtherTrees()
+        self.refreshCurrentTree()
+
+    def refreshCurrentTree(self):
+        self.cancelPendingNodePreview()
+        self.cancelInlineRename()
+        self.cancelMoveNode()
+        selection = self.tree.selection()
+        selected_path = self.get_node_path(selection[0]) if selection else ''
+
+        def expanded_paths(parent):
+            for node in self.tree.get_children(parent):
+                if self.tree.item(node, 'open'):
+                    yield self.get_node_path(node)
+                    yield from expanded_paths(node)
+
+        paths = list(expanded_paths(''))
+        self.populateNodeTree()
+        for path in paths:
+            if not self.pathInTreeView(path) or not os.path.isfile(self.resolveNodePath(path) + '.rtf'):
+                continue
+            node = self.find_self(path)
+            if node and not self.tree.item(node, 'open'):
+                self.populateNodeTree(self.resolveNodePath(path), node)
+                self.tree.item(node, open=True)
+        if selected_path and self.selectNodePath(selected_path, open_document=False) is None:
+            document = self.open_documents.get(self.editor_tabs.select())
+            if document is not None and document.path:
+                self.selectNodePath(document.relative_path, open_document=False)
+        self.active_tree_view.needs_refresh = False
+        self.treeOpenClose(None)
 
 if __name__ == '__main__':
     dev_version_number = 1.16

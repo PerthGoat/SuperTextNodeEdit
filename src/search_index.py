@@ -90,11 +90,8 @@ def _gram_hash(gram: str) -> bytes:
 
 
 def _ngrams(text: str, width: int) -> set[bytes]:
-    normalized = text.casefold()
-    return {
-        _gram_hash(normalized[index:index + width])
-        for index in range(max(0, len(normalized) - width + 1))
-    }
+    grams = {text[index:index + width] for index in range(len(text) - width + 1)}
+    return {_gram_hash(gram) for gram in grams}
 
 
 def _index_grams(text: str) -> set[bytes]:
@@ -137,23 +134,27 @@ class NoteSearchIndex:
     def _connect(self):
         os.makedirs(self.node_root, exist_ok=True)
         connection = sqlite3.connect(self.db_path, timeout=30)
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS files (
-                path TEXT PRIMARY KEY,
-                mtime_ns INTEGER NOT NULL,
-                size INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS grams (
-                path TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
-                gram BLOB NOT NULL,
-                PRIMARY KEY (path, gram)
-            ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS grams_by_gram ON grams(gram, path);
-            """
-        )
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS files (
+                    path TEXT PRIMARY KEY,
+                    mtime_ns INTEGER NOT NULL,
+                    size INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS grams (
+                    path TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+                    gram BLOB NOT NULL,
+                    PRIMARY KEY (path, gram)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS grams_by_gram ON grams(gram, path);
+                """
+            )
+        except sqlite3.Error:
+            connection.close()
+            raise
         return connection
 
     def _iter_note_files(self):

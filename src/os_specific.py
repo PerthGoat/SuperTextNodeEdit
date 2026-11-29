@@ -118,8 +118,8 @@ function run(argv) {
 """
 
     def __init__(self):
-        self._mac_pending_items = None
-        self._mac_pending_files = None
+        self._mac_pending_items: list[tuple[str, bytes]] | None = None
+        self._mac_pending_files: list[str] = []
 
         if sys.platform == "darwin":
             self.text_encoding = "utf-8"
@@ -322,7 +322,7 @@ function run(argv) {
         # AppKit pasteboards do not need locking.  Writes are accumulated so a
         # single clear can advertise plain text, rich text, and HTML together.
         self._mac_pending_items = None
-        self._mac_pending_files = None
+        self._mac_pending_files = []
 
     def __macosclearclipboard(self):
         self._mac_pending_items = []
@@ -341,9 +341,9 @@ function run(argv) {
             ],
             "files": self._mac_pending_files,
         }
-        self.__runosascript(self._MAC_WRITE_SCRIPT, input_data=json.dumps(payload))
         self._mac_pending_items = None
-        self._mac_pending_files = None
+        self._mac_pending_files = []
+        self.__runosascript(self._MAC_WRITE_SCRIPT, input_data=json.dumps(payload))
 
     def __macosregisterformat(self, name):
         # Windows-only companion formats are unnecessary when NSURL objects
@@ -353,9 +353,10 @@ function run(argv) {
     def __macosclipboard(self, data, data_type):
         if not isinstance(data, bytes):
             raise TypeError(f"Clipboard data must be bytes, not {type(data)!r}")
-        if self._mac_pending_items is None:
+        pending_items = self._mac_pending_items
+        if pending_items is None:
             # Be forgiving of direct use outside the open/close transaction.
-            self.__macosclearclipboard()
+            self._mac_pending_items = pending_items = []
 
         if data_type == self.FILES:
             self._mac_pending_files.extend(self.__filepathsfromdropbytes(data))
@@ -384,7 +385,7 @@ function run(argv) {
         # A later version of the same UTI should replace, rather than duplicate,
         # the representation already queued for this pasteboard item.
         self._mac_pending_items = [
-            item for item in self._mac_pending_items if item[0] != native_type
+            item for item in pending_items if item[0] != native_type
         ]
         self._mac_pending_items.append((native_type, native_data))
 

@@ -51,9 +51,10 @@ class Attachment(dict):
         self.owner = owner
 
     def blob_path(self):
-        if not self.owner or not self.owner.path or not BLOB_NAME.fullmatch(self.reference or ''):
+        reference = self.reference
+        if not self.owner or not self.owner.path or not reference or not BLOB_NAME.fullmatch(reference):
             raise ValueError('Invalid attachment reference')
-        return Path(self.owner.path[:-4]) / '.attachments' / self.reference
+        return Path(self.owner.path[:-4]) / '.attachments' / reference
 
     def __getitem__(self, key):
         if key == 'data':

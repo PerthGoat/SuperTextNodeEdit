@@ -1,4 +1,5 @@
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -47,6 +48,14 @@ class TestNoteSearchIndex(unittest.TestCase):
         self.assertNotIn("736563726574", text)
         self.assertIn("Visible link", text)
         self.assertNotIn("68747470733a", text)
+
+    def test_connection_closes_when_index_setup_fails(self):
+        connection = mock.Mock()
+        connection.executescript.side_effect = sqlite3.DatabaseError('broken schema')
+        with mock.patch('src.search_index.sqlite3.connect', return_value=connection):
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.index.refresh()
+        connection.close.assert_called_once_with()
 
     def test_search_finds_case_insensitive_substrings_in_nested_notes(self):
         self.write_note("alpha.rtf", "A searchable HayStack value")

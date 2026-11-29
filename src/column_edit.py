@@ -86,7 +86,9 @@ class ColumnEditor:
         return 'break'
 
     def bounds(self):
-        row1, col1, row2, col2 = self.rectangle
+        rectangle = self.rectangle
+        assert rectangle is not None
+        row1, col1, row2, col2 = rectangle
         return min(row1, row2), max(row1, row2), min(col1, col2), max(col1, col2)
 
     def paint(self):

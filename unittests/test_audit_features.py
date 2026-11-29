@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from typing import Any
 from unittest import mock
 
 import unittests.test_app_functionality as fixtures
@@ -26,6 +27,9 @@ class FilenameTests(unittest.TestCase):
 
 @unittest.skipUnless(fixtures.can_create_tk(), 'Tk display unavailable')
 class EditorAuditTests(unittest.TestCase):
+    window: Any
+    node_dir: Path
+
     setUp = fixtures.TestRTFWindowFunctionality.setUp
     cleanup_window = fixtures.TestRTFWindowFunctionality.cleanup_window
     write_node = fixtures.TestRTFWindowFunctionality.write_node
@@ -153,6 +157,41 @@ class EditorAuditTests(unittest.TestCase):
         self.assertEqual('No matches', finder.status.get())
         finder.close()
         self.assertFalse(self.window.text.tag_ranges('find_all'))
+        self.assertEqual([], finder.matches)
+        self.assertEqual([], finder.query.trace_info())
+
+    def test_ascii_box_dialog_cannot_edit_a_reused_preview_tab(self):
+        first = self.open_note()
+        self.write_node('beta', 'Other note')
+        self.window.populateNodeTree()
+        self.window.showAsciiBoxDialog()
+        dialog = self.window.window.winfo_children()[-1]
+        self.window.previewNodeInFirstTab(self.window.find_self('beta'))
+        self.assertIs(first, self.window.active_document)
+        frame, = dialog.winfo_children()
+        next(button for button in frame.winfo_children() if button.winfo_class() == 'TButton').invoke()
+        self.assertFalse(dialog.winfo_exists())
+        self.assertEqual({}, self.window.text.boxes.boxes)
+        self.assertFalse(first.text.edit_modified())
+
+    def test_range_formatting_keeps_mixed_styles_in_compact_history(self):
+        self.open_note(body='a' * 4000)
+        app = self.window
+        app.applyStylePropertyToRange('1.1000', '1.3000', 'highlight', '#ffff00')
+        with mock.patch.object(app, 'getTextStyleAt', wraps=app.getTextStyleAt) as style_at:
+            app.applyStylePropertyToRange('1.500', '1.3500', 'bold', True)
+        self.assertLessEqual(style_at.call_count, 6)
+        entry = app.active_document.formatting_undo_stack[-1]
+        self.assertEqual(32, len(entry.text_digest))
+        self.assertEqual(3, len(entry.after))
+        self.assertTrue(app.getTextStyleAt('1.1000')['bold'])
+        self.assertEqual('#ffff00', app.getTextStyleAt('1.1000')['highlight'])
+        app.undoDocument()
+        self.assertFalse(app.getTextStyleAt('1.1000')['bold'])
+        self.assertEqual('#ffff00', app.getTextStyleAt('1.1000')['highlight'])
+        app.undoDocument()
+        self.assertFalse(app.text.edit_modified())
+        self.assertFalse(app.active_document.dirty)
 
     def test_ascii_box_edits_round_trip_and_notebook_search_uses_content(self):
         self.open_note()

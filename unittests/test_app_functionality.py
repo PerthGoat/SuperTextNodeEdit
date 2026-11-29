@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
+from src.uicomponents import ScrollableText
 import tempfile
 import threading
 import tkinter as tk
@@ -290,7 +292,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         first_document = self.window.active_document
 
         beta = self.window.find_self("beta")
-        event = SimpleNamespace(x=10, y=20)
+        event = SimpleNamespace(widget=self.window.tree.widget, x=10, y=20)
         with mock.patch.object(self.window.tree, "identify", return_value=beta):
             self.window.openNodeFromTreeDoubleClick(event)
         pinned_document = self.window.active_document
@@ -312,7 +314,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.window.populateNodeTree()
         self.window.tryReadShowRTF(None)
         beta = self.window.find_self("beta")
-        event = SimpleNamespace(x=10, y=20)
+        event = SimpleNamespace(widget=self.window.tree.widget, x=10, y=20)
 
         with (
             mock.patch.object(self.window.tree, "identify", return_value=beta),
@@ -322,6 +324,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
                 return_value="Treeitem.text",
             ),
         ):
+            self.window.onTreeButtonPress(event)
             self.window.scheduleNodePreview(event)
             self.assertIsNotNone(self.window.tree_single_click_after_id)
             result = self.window.openNodeFromTreeDoubleClick(event)
@@ -342,7 +345,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         alpha = self.window.find_self("alpha")
         first_document = self.window.active_document
         self.window.text.insert("end-1c", " changed")
-        event = SimpleNamespace(x=10, y=20)
+        event = SimpleNamespace(widget=self.window.tree.widget, x=10, y=20)
 
         with mock.patch.object(self.window.tree, "identify", return_value=alpha):
             result = self.window.openNodeFromTreeDoubleClick(event)
@@ -372,7 +375,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.window.tryReadShowRTF(None)
         preview_document = self.window.active_document
         alpha = self.window.find_self("alpha")
-        event = SimpleNamespace(x=10, y=20)
+        event = SimpleNamespace(widget=self.window.tree.widget, x=10, y=20)
 
         with mock.patch.object(self.window.tree, "identify", return_value=alpha):
             self.window.openNodeFromTreeDoubleClick(event)
@@ -444,7 +447,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.window.tryReadShowRTF(None)
         preview_document = self.window.active_document
         alpha = self.window.find_self("alpha")
-        event = SimpleNamespace(x=10, y=20)
+        event = SimpleNamespace(widget=self.window.tree.widget, x=10, y=20)
         with mock.patch.object(self.window.tree, "identify", return_value=alpha):
             self.window.openNodeFromTreeDoubleClick(event)
         dedicated_document = self.window.active_document
@@ -605,6 +608,170 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         ]
 
         self.assertIn("Reload from Disk", labels)
+
+    def test_focused_tree_has_its_own_note_tabs_and_shows_nested_notes(self):
+        branch = os.path.join('alpha', 'branch')
+        child = os.path.join(branch, 'child')
+        self.write_node('alpha', 'Alpha')
+        self.write_node(branch, 'Branch note')
+        self.write_node(child, 'Child note')
+        self.write_node('other', 'Other note')
+        self.window.populateNodeTree()
+        self.window.selectNodePath('other')
+        all_notes = self.window.all_notes_view
+        all_tabs = all_notes.note_tabs.tabs()
+
+        self.window.selectNodePath(branch, open_document=False)
+        self.window.node_context_menu.invoke('Open Tree in New Tab')
+        focused = self.window.active_tree_view
+        self.window.window.deiconify()
+        self.window.window.update()
+        self.assertGreater(focused.pane.sashpos(0), 100)
+        branch_item, = focused.tree.get_children()
+        self.assertEqual(branch, self.window.get_node_path(branch_item))
+        self.assertTrue(focused.tree.item(branch_item, 'open'))
+        self.assertEqual('Branch note', self.window.text.get('1.0', 'end-1c'))
+
+        self.window.selectNodePath(child)
+        self.window.text.insert('end-1c', ' edited')
+        focused_tabs = focused.note_tabs.tabs()
+        self.assertEqual(2, len(focused_tabs))
+        self.assertEqual(all_tabs, all_notes.note_tabs.tabs())
+        self.window.tree_tabs.select(all_notes.pane)
+        self.window.window.update()
+        self.assertEqual('Other note', self.window.text.get('1.0', 'end-1c'))
+        self.window.tree_tabs.select(focused.pane)
+        self.window.window.update()
+        self.assertEqual(focused_tabs, focused.note_tabs.tabs())
+        self.assertEqual('Child note edited', self.window.text.get('1.0', 'end-1c'))
+        self.assertTrue(focused.note_tabs.tab(focused.note_tabs.select(), 'text').startswith('* '))
+
+    def test_tree_rename_updates_focused_view_and_open_notes(self):
+        self.write_node('alpha', 'Alpha')
+        self.write_node(Path('alpha') / 'child', 'Child')
+        self.window.populateNodeTree()
+        focused = self.window.openSelectedTreeTab()
+        self.window.selectNodePath(os.path.join('alpha', 'child'))
+        document = self.window.active_document
+
+        self.window.selectTreeView(self.window.all_notes_view)
+        self.window.renameFileAndDir(self.window.find_self('alpha'), 'alpha', 'renamed')
+        self.assertEqual('renamed', focused.root_path)
+        self.assertEqual('renamed', self.window.tree_tabs.tab(focused.pane, 'text'))
+        self.window.selectTreeView(focused)
+        self.assertIs(document, self.window.active_document)
+        renamed_child = os.path.join('renamed', 'child')
+        self.assertEqual(renamed_child, document.relative_path)
+        self.assertTrue(self.window.find_self(renamed_child))
+
+    def test_close_tree_tab_prompts_and_preserves_other_views(self):
+        self.write_node('alpha', 'Alpha')
+        self.write_node('other', 'Other note')
+        self.window.populateNodeTree()
+        self.window.selectNodePath('other')
+        all_document = self.window.active_document
+        self.window.text.insert('end-1c', ' still unsaved')
+        self.window.selectNodePath('alpha', open_document=False)
+        focused = self.window.openSelectedTreeTab()
+        self.window.text.insert('end-1c', ' saved')
+
+        with mock.patch.object(app.messagebox, 'askyesnocancel', return_value=None):
+            self.assertIsNone(self.window.closeCurrentTreeTab())
+        self.assertIs(focused, self.window.active_tree_view)
+
+        with mock.patch.object(app.messagebox, 'askyesnocancel', return_value=True):
+            self.assertEqual('break', self.window.closeCurrentTreeTab())
+        self.assertIs(all_document, self.window.active_document)
+        self.assertTrue(all_document.text.edit_modified())
+        self.assertEqual('Other note still unsaved', self.window.text.get('1.0', 'end-1c'))
+        self.assertIn('Alpha saved', (self.node_dir / 'alpha.rtf').read_text(encoding='utf-8'))
+        self.assertEqual(1, len(self.window.tree_tabs.tabs()))
+
+    def test_switching_notebooks_saves_and_removes_focused_tree_tabs(self):
+        note_file = self.write_node('alpha', 'Alpha')
+        self.window.populateNodeTree()
+        focused = self.window.openSelectedTreeTab()
+        self.window.text.insert('end-1c', ' saved on switch')
+        self.window.selectTreeView(self.window.all_notes_view)
+
+        other = self.root / 'other'
+        other.mkdir()
+        with mock.patch.object(app.messagebox, 'askyesnocancel', return_value=True) as prompt:
+            self.assertEqual('break', self.window.openNotebook(other))
+        prompt.assert_called_once()
+        self.assertFalse(focused.pane.winfo_exists())
+        self.assertEqual(1, len(self.window.tree_tabs.tabs()))
+        self.assertEqual((), self.window.tree.get_children())
+        self.assertIn('Alpha saved on switch', note_file.read_text(encoding='utf-8'))
+
+    def test_node_menu_opens_a_rich_note_in_one_reusable_window(self):
+        self.write_node("alpha", "Alpha text")
+        nested_path = Path("alpha") / "beta"
+        self.write_node(nested_path, r"{\b Beta text}")
+        self.window.populateNodeTree()
+        self.window.selectNodePath(str(nested_path), open_document=False)
+        tabs = self.window.editor_tabs.tabs()
+
+        self.window.node_context_menu.invoke("Open in New Window")
+        document = self.window.active_document
+        self.assertIsInstance(document.window, tk.Toplevel)
+        self.assertIn("alpha \u203a beta", document.window.title())
+        self.assertEqual("Beta text", document.text.get("1.0", "end-1c"))
+        self.assertTrue(self.window.getTextStyleAt("1.0")["bold"])
+        self.assertEqual(tabs, self.window.editor_tabs.tabs())
+        self.assertIs(document, self.window.openSelectedNoteInNewWindow())
+
+    def test_tab_and_note_window_share_unsaved_edits_and_saves(self):
+        note_file = self.write_node("alpha", "Alpha text")
+        self.window.populateNodeTree()
+        tab = self.window.tryReadShowRTF(None)
+        tab.text.insert("end-1c", " from tab")
+
+        self.window.tab_context_menu.invoke("Open in New Window")
+        document = self.window.active_document
+        self.assertIsNotNone(document.window)
+        self.assertEqual("Alpha text from tab", document.text.get("1.0", "end-1c"))
+        self.assertTrue(document.window.title().startswith("* "))
+        document.text.insert("end-1c", " and window")
+        self.window.activateMainEditor()
+        self.assertEqual("Alpha text from tab and window", tab.text.get("1.0", "end-1c"))
+
+        self.window.activateDocument(document)
+        self.assertTrue(self.window.writeCurrentDocument(show_confirmation=False))
+        self.assertIn("Alpha text from tab and window", note_file.read_text(encoding="utf-8"))
+        self.assertFalse(tab.text.edit_modified())
+        self.assertFalse(document.window.title().startswith("* "))
+
+    def test_opening_a_tab_preserves_unsaved_changes_from_a_note_window(self):
+        self.write_node("alpha", "Alpha text")
+        self.window.populateNodeTree()
+        document = self.window.openSelectedNoteInNewWindow()
+        document.text.insert("end-1c", " from window")
+
+        tab = self.window.tryReadShowRTF(None)
+        self.assertIsNone(tab.window)
+        self.assertEqual("Alpha text from window", tab.text.get("1.0", "end-1c"))
+        self.assertTrue(tab.text.edit_modified())
+        self.window.activateDocument(document)
+        self.assertEqual("Alpha text from window", document.text.get("1.0", "end-1c"))
+
+    def test_dirty_note_window_can_cancel_close_and_save_on_notebook_switch(self):
+        note_file = self.write_node("alpha", "Alpha text")
+        self.window.populateNodeTree()
+        document = self.window.openSelectedNoteInNewWindow()
+        document.text.insert("end-1c", " saved on switch")
+
+        with mock.patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            self.assertFalse(self.window.closeDocument(document.tab_id))
+        self.assertTrue(document.window.winfo_exists())
+
+        other = self.root / "other"
+        other.mkdir()
+        with mock.patch.object(app.messagebox, "askyesnocancel", return_value=True) as prompt:
+            self.assertEqual("break", self.window.openNotebook(other))
+        prompt.assert_called_once()
+        self.assertFalse(document.window.winfo_exists())
+        self.assertIn("Alpha text saved on switch", note_file.read_text(encoding="utf-8"))
 
     def test_text_wrapping_is_configured_per_document(self):
         first_document = self.window.active_document
@@ -830,6 +997,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         for parent in (self.window.search_popup, self.window.archive_popup):
             popup, = (child for child in parent.winfo_children() if isinstance(child, tk.Toplevel))
             preview, = (child for child in popup.winfo_children() if isinstance(child, app.ScrollableText))
+            preview = cast(ScrollableText, preview)
             self.assertEqual("Search phrase\nFull archived text", preview.get("1.0", "end-1c"))
             self.assertEqual("disabled", preview.widget.cget("state"))
 
@@ -855,7 +1023,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.assertEqual(beta, self.window.selected_node)
         self.assertEqual((beta,), self.window.tree.selection())
         context_menu.tk_popup.assert_called_once_with(110, 220)
-        context_menu.grab_release.assert_called_once_with()
+        context_menu.grab_release.assert_not_called()
 
     def test_text_context_menu_preserves_selection_clicked_inside_it(self):
         self.window.text.insert("1.0", "selected text")
@@ -880,7 +1048,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.assertNotIn("Copy Table as TSV", labels)
         self.assertNotIn("Copy Table as HTML", labels)
         context_menu.tk_popup.assert_called_once_with(110, 220)
-        context_menu.grab_release.assert_called_once_with()
+        context_menu.grab_release.assert_not_called()
 
     def test_text_context_menu_includes_actions_for_right_clicked_hyperlink(self):
         self.window.text.insert("1.0", "Read docs")
@@ -981,13 +1149,8 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.assertNotIn("Copy Table as TSV", labels)
 
     def test_embedded_image_at_point_uses_displayed_image_bounds(self):
-        dump = [
-            ("text", "before", "1.0"),
-            ("image", "pyimage1", "1.6"),
-        ]
-
         with (
-            mock.patch.object(self.window.text, "dump", return_value=dump),
+            mock.patch.object(self.window.text, "dump", return_value=[("image", "pyimage1", "1.6")]) as dump,
             mock.patch.object(
                 self.window.text,
                 "bbox",
@@ -1000,6 +1163,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.assertEqual("pyimage1", hit["name"])
         self.assertEqual("1.6", hit["index"])
         self.assertIsNone(miss)
+        dump.assert_called_with('1.0', 'end', image=True)
 
     def test_copy_context_image_places_bitmap_on_clipboard(self):
         embedded_name = self.window.createEmbeddedImage(
@@ -1263,6 +1427,116 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.window.killUIPopup()
         self.assertIsNone(self.window.UI_popup)
 
+    def test_symbol_picker_shows_recent_symbols_and_records_only_insertions(self):
+        self.write_node('alpha', 'Alpha text')
+        self.window.populateNodeTree()
+        document = self.window.tryReadShowRTF(None)
+        dialog = self.window.showInsertSpecialCharacterDialog()
+        content, = dialog.winfo_children()
+        self.assertNotIn('recent_symbols', content.children)
+        self.window.killUIPopup()
+
+        self.window.insertSpecialCharacter('✓')
+        self.window.insertSpecialCharacter('→')
+        dialog = self.window.showInsertSpecialCharacterDialog()
+        content, = dialog.winfo_children()
+        label, grid = content.children['recent_symbols'].winfo_children()
+        buttons = grid.winfo_children()
+        self.assertEqual('Recent symbols', label.cget('text'))
+        self.assertEqual(['→', '✓'], [button.cget('text') for button in buttons])
+        buttons[1].invoke()
+        self.window.killUIPopup()
+        self.assertEqual(['→', '✓'], self.window.recentSpecialCharacters())
+
+        dialog = self.window.showInsertSpecialCharacterDialog()
+        content, = dialog.winfo_children()
+        _label, grid = content.children['recent_symbols'].winfo_children()
+        grid.winfo_children()[1].invoke()
+        button_row = content.grid_slaves(row=4)[0]
+        next(button for button in button_row.winfo_children() if button.cget('text') == 'Insert').invoke()
+        self.assertIsNone(self.window.UI_popup)
+        self.assertEqual('Alpha text✓→✓', document.text.get('1.0', 'end-1c'))
+        self.assertEqual(['✓', '→'], self.window.recentSpecialCharacters())
+
+    def test_recent_symbols_are_bounded_and_survive_reopening_the_config(self):
+        symbols = app.SPECIAL_CHARACTER_GROUPS[0][1]
+        for character in symbols:
+            self.window.insertSpecialCharacter(character)
+        self.window.insertSpecialCharacter(symbols[3])
+
+        expected = [symbols[3], *[symbol for symbol in reversed(symbols) if symbol != symbols[3]]]
+        config = configparser.ConfigParser()
+        config.read(self.window.configFile, encoding='utf-8')
+        self.window.config_dict = config
+        self.assertEqual(expected[:app.RECENT_SYMBOL_LIMIT], self.window.recentSpecialCharacters())
+
+    def test_recent_symbols_ignore_malformed_or_unusable_preferences(self):
+        self.window.config_dict['symbol_picker'] = {'recent': '{invalid'}
+        self.assertEqual([], self.window.recentSpecialCharacters())
+        self.window.config_dict['symbol_picker']['recent'] = json.dumps(['✓', None, '✓', 'two', '\n', '→'])
+        self.assertEqual(['✓', '→'], self.window.recentSpecialCharacters())
+
+    def test_tree_release_needs_a_press_on_the_same_row(self):
+        self.write_node('alpha', 'Alpha text')
+        self.write_node('beta', 'Beta text')
+        self.window.populateNodeTree()
+        document = self.window.tryReadShowRTF(None)
+        tree = self.window.tree
+        alpha = self.window.find_self('alpha')
+        beta = self.window.find_self('beta')
+        press = SimpleNamespace(widget=tree.widget, x=20, y=20)
+        release = SimpleNamespace(widget=tree.widget, x=20, y=40)
+        with (
+            mock.patch.object(tree.widget, 'identify_element', return_value='text'),
+            mock.patch.object(tree, 'identify', side_effect=lambda _kind, _x, y: alpha if y == 20 else beta),
+        ):
+            self.window.scheduleNodePreview(release)
+            self.assertIsNone(self.window.tree_single_click_after_id)
+            self.window.onTreeButtonPress(press)
+            self.window.scheduleNodePreview(release)
+            self.assertIsNone(self.window.tree_single_click_after_id)
+            self.window.onTreeButtonPress(release)
+            self.window.scheduleNodePreview(release)
+            self.assertIsNotNone(self.window.tree_single_click_after_id)
+
+            menu = self.window.menus['insert']
+            menu.tk.call(menu.cget('postcommand'))
+            self.assertIsNone(self.window.tree_single_click_after_id)
+        self.assertIs(document, self.window.active_document)
+
+    def test_symbol_picker_keeps_grab_until_double_click_release(self):
+        self.write_node('alpha', 'Alpha text')
+        self.write_node('beta', 'Beta text')
+        self.window.populateNodeTree()
+        document = self.window.tryReadShowRTF(None)
+        self.window.window.deiconify()
+        self.window.window.update()
+        document.text.mark_set('insert', 'end-1c')
+        dialog = self.window.showInsertSpecialCharacterDialog()
+        self.window.window.update()
+        self.assertIs(dialog, dialog.grab_current())
+        pending_widgets = [dialog]
+        for widget in pending_widgets:
+            if isinstance(widget, tk.Button) and widget.cget('text') == '©':
+                button = widget
+                break
+            pending_widgets.extend(widget.winfo_children())
+        else:
+            self.fail('Could not find the copyright character button')
+
+        button.event_generate('<ButtonPress-1>', x=5, y=5, time=1000)
+        button.event_generate('<ButtonRelease-1>', x=5, y=5, time=1010)
+        button.event_generate('<ButtonPress-1>', x=5, y=5, time=1100)
+        self.assertTrue(dialog.winfo_exists())
+        self.assertIs(dialog, dialog.grab_current())
+        self.assertEqual('Alpha text', document.text.get('1.0', 'end-1c'))
+
+        button.event_generate('<ButtonRelease-1>', x=5, y=5, time=1110)
+        self.assertFalse(dialog.winfo_exists())
+        self.assertIsNone(self.window.window.grab_current())
+        self.assertIs(document, self.window.active_document)
+        self.assertEqual('Alpha text©', document.text.get('1.0', 'end-1c'))
+
     def test_insert_horizontal_rule_splits_text_and_uses_embedded_element(self):
         self.window.text.insert("1.0", "BeforeAfter")
         self.window.text.mark_set("insert", "1.6")
@@ -1467,6 +1741,76 @@ class TestRTFWindowFunctionality(unittest.TestCase):
             ],
             widths,
         )
+
+    def test_table_columns_align_after_loading_attachments(self):
+        def rtf_attachment(filename):
+            return (
+                r'{\*\supertextfile {\supertextfilename ' + filename.encode().hex() +
+                r'}{\supertextdata 61}}'
+            )
+
+        self.write_node(
+            'survey',
+            r'| File{\tab }| Location{\tab }| Status{\tab }|{\par }'
+            '| ' + rtf_attachment('cedar-ridge-field-survey-2026.txt') +
+            r'{\tab }| Ridge{\tab }| Ready{\tab }|{\par }'
+            r'| Notes{\tab }| ' + rtf_attachment('stream-crossing-checklist.txt') +
+            r'{\tab }| Draft{\tab }|',
+        )
+        self.window.populateNodeTree()
+        self.window.tryReadShowRTF(None)
+        self.window.window.deiconify()
+        self.window.window.update()
+
+        # Use the actual positions of the rendered pipes after the tabs.
+        editor = self.window.text
+        pipe_positions = []
+        for line in range(1, 4):
+            start = f'{line}.0'
+            positions = []
+            for _ in range(3):
+                tab = editor.widget.search('\t', start, stopindex=f'{line}.end')
+                self.assertTrue(tab)
+                start = editor.index(f'{tab}+1c')
+                positions.append(editor.bbox(start)[0])
+            pipe_positions.append(positions)
+        self.assertEqual(pipe_positions[0], pipe_positions[1])
+        self.assertEqual(pipe_positions[0], pipe_positions[2])
+        self.assertFalse(editor.edit_modified())
+
+    def test_pasting_attachments_marks_note_modified_and_reflows_table(self):
+        self.write_node('survey', r'| File{\tab }| Status{\tab }|{\par }| {\tab }| Ready{\tab }|')
+        self.window.populateNodeTree()
+        self.window.tryReadShowRTF(None)
+        self.window.window.update_idletasks()
+        editor = self.window.text
+        editor.mark_set('insert', '2.2')
+        local_file = self.root / 'north-ridge-observation-checklist.txt'
+        local_file.write_text('Survey notes', encoding='utf-8')
+
+        self.assertFalse(editor.edit_modified())
+        first_stop = self.window.tableTabStopsForLines(1, 2)[0]
+        with mock.patch.object(self.window.clip, 'get_file_paths', return_value=[str(local_file)]):
+            for _ in range(2):
+                self.window.pasteFromClipboard()
+                self.assertTrue(editor.edit_modified())
+                self.assertIsNotNone(self.window.table_layout_after_id)
+                self.window.window.update_idletasks()
+                table_tag = next(tag for tag in editor.tag_names('1.0') if self.window.isTableTag(tag))
+                tabs = editor.widget.tk.splitlist(editor.tag_cget(table_tag, 'tabs'))
+                updated_stop = int(tabs[0])
+                self.assertGreater(updated_stop, first_stop)
+                first_stop = updated_stop
+
+    def test_table_layout_keeps_attachments_on_a_row_containing_dashes(self):
+        editor = self.window.text
+        editor.insert('1.0', '| Document\t| Status\t|\n| ---\t| ---\t|')
+        name = self.window.createEmbeddedFile('2.2', 'survey.txt', b'survey')
+
+        self.window.refreshTableLayout()
+
+        self.assertIn(name, editor.widget.window_names())
+        self.assertEqual('| ---\t| ---\t|', editor.get('2.0', '2.end'))
 
     def test_rtf_export_and_import_round_trips_tabs(self):
         self.window.openFile = str(self.node_dir / "scratch.rtf")
@@ -2293,6 +2637,60 @@ class TestRTFWindowFunctionality(unittest.TestCase):
 
         self.assertEqual((100, 50), (width, height))
 
+    def test_bulleted_list_formats_whole_selected_lines_and_undoes_as_one_edit(self):
+        self.write_node('list', r'{\b First}{\par }Second{\par }Outside the selection')
+        self.window.populateNodeTree()
+        self.window.tryReadShowRTF(None)
+        editor = self.window.text
+        editor.tag_add('sel', '1.2', '3.0')
+
+        self.window.formatting_ribbon.list_buttons[0].invoke()
+
+        self.assertEqual('• First\n• Second\nOutside the selection', editor.get('1.0', 'end-1c'))
+        self.assertTrue(self.window.getTextStyleAt('1.2')['bold'])
+        self.window.undoDocument()
+        self.assertEqual('First\nSecond\nOutside the selection', editor.get('1.0', 'end-1c'))
+        self.window.redoDocument()
+        self.assertEqual('• First\n• Second\nOutside the selection', editor.get('1.0', 'end-1c'))
+
+    def test_checklist_enter_continues_unchecked_and_exits_an_empty_item(self):
+        self.write_node('list', 'First')
+        self.window.populateNodeTree()
+        self.window.tryReadShowRTF(None)
+        editor = self.window.text
+        self.window.menus['insert'].invoke('Checklist')
+        self.window.menus['insert'].invoke('Toggle Checkbox')
+        enter = SimpleNamespace(state=0, keysym='Return', char='\r')
+
+        self.window.insertTypedTextWithCurrentStyle(enter)
+        self.assertEqual('☑ First\n☐ ', editor.get('1.0', 'end-1c'))
+        self.window.insertTypedTextWithCurrentStyle(enter)
+        self.assertEqual('☑ First\n', editor.get('1.0', 'end-1c'))
+        self.window.insertTypedText('Outside')
+        self.assertEqual('☑ First\nOutside', editor.get('1.0', 'end-1c'))
+
+    def test_checklist_click_and_saved_state_round_trip(self):
+        self.write_node('list', 'First')
+        self.window.populateNodeTree()
+        self.window.tryReadShowRTF(None)
+        self.window.toggleChecklist()
+        self.window.window.deiconify()
+        self.window.window.update()
+        editor = self.window.text
+        x, y, _width, _height = editor.bbox('1.0')
+
+        event = SimpleNamespace(x=x + 1, y=y + 1, widget=editor.widget, state=0)
+        self.assertEqual('break', self.window.clickChecklistItem(event))
+        self.assertEqual('☑ First', editor.get('1.0', 'end-1c'))
+        self.window.undoDocument()
+        self.assertEqual('☐ First', editor.get('1.0', 'end-1c'))
+        self.window.redoDocument()
+        self.assertTrue(self.window.writeCurrentDocument(show_confirmation=False))
+        self.window.reloadCurrentDocument()
+        self.assertEqual('☑ First', editor.get('1.0', 'end-1c'))
+        self.window.toggleChecklistItem()
+        self.assertEqual('☐ First', editor.get('1.0', 'end-1c'))
+
     def test_toolbar_size_updates_from_current_selection(self):
         self.window.text.insert("1.0", "Small Big")
         self.window.applyStylePropertyToRange("1.0", "1.5", "font_size", 10)
@@ -2306,6 +2704,122 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         self.window.text.tag_add("sel", "1.6", "1.9")
         self.window.updateToolbarStyleFromSelection()
         self.assertEqual(24, self.window.font_size_var.get())
+
+    def test_ribbon_formats_selection_and_reflects_saved_style(self):
+        self.write_node('survey', 'Plain title')
+        self.window.populateNodeTree()
+        self.window.tryReadShowRTF(None)
+        editor = self.window.text
+        ribbon = self.window.formatting_ribbon
+        editor.tag_add('sel', '1.6', '1.10')
+
+        ribbon.font_family.set('Arial')
+        ribbon.font_family.event_generate('<<ComboboxSelected>>')
+        ribbon.font_size.set('24')
+        ribbon.font_size.event_generate('<<ComboboxSelected>>')
+        for key in ('bold', 'italic', 'underline'):
+            ribbon.toggles[key][0].invoke()
+        with mock.patch.object(app.colorchooser, 'askcolor', return_value=((0, 0, 128), '#000080')):
+            ribbon.text_color.invoke()
+
+        self.assertEqual(('1.6', '1.10'), self.window.selectedTextRange())
+        selected_style = self.window.getTextStyleAt('1.6')
+        self.assertEqual(
+            dict(self.window.defaultTextStyle(), font_family='Arial', font_size=24,
+                 bold=True, italic=True, underline=True, color='#000080'),
+            selected_style,
+        )
+        self.assertEqual(self.window.defaultTextStyle(), self.window.getTextStyleAt('1.0'))
+        self.assertTrue(self.window.writeCurrentDocument(show_confirmation=False))
+        self.window.reloadCurrentDocument()
+        self.assertEqual(selected_style, self.window.getTextStyleAt('1.6'))
+        editor.tag_add('sel', '1.6', '1.10')
+        editor.widget.event_generate('<<Selection>>')
+        self.window.window.update_idletasks()
+        self.assertEqual('Arial', ribbon.font_family.get())
+        self.assertEqual('24', ribbon.font_size.get())
+        self.assertTrue(ribbon.toggles['bold'][0].instate(['selected']))
+
+    def test_highlight_ribbon_keeps_foreground_through_save_clear_and_undo(self):
+        note = self.write_node('survey', 'Plain title')
+        self.window.populateNodeTree()
+        self.window.tryReadShowRTF(None)
+        editor = self.window.text
+        ribbon = self.window.formatting_ribbon
+        editor.tag_add('sel', '1.6', '1.11')
+        self.window.applyStylePropertyToSelection('color', '#000080')
+        with mock.patch.object(app.colorchooser, 'askcolor', return_value=((255, 241, 168), '#fff1a8')):
+            ribbon.highlight_menu.invoke('Choose Color…')
+
+        highlighted = self.window.getTextStyleAt('1.6')
+        self.assertEqual('#fff1a8', highlighted['highlight'])
+        self.assertEqual('#000080', highlighted['color'])
+        self.assertIsNone(self.window.getTextStyleAt('1.0')['highlight'])
+        tag = self.window.getStyleTag(highlighted)
+        self.assertEqual('#fff1a8', editor.tag_cget(tag, 'background'))
+        self.assertEqual('#000080', editor.tag_cget(tag, 'foreground'))
+        self.assertGreater(editor.tag_names().index('sel'), editor.tag_names().index(tag))
+        self.assertTrue(self.window.writeCurrentDocument(show_confirmation=False))
+        self.assertIn(r'\cf1\highlight2 title', note.read_text(encoding='utf-8'))
+        self.window.reloadCurrentDocument()
+        self.assertEqual(highlighted, self.window.getTextStyleAt('1.6'))
+
+        editor.tag_add('sel', '1.6', '1.11')
+        ribbon.highlight_menu.invoke('No Highlight')
+        self.assertEqual(dict(highlighted, highlight=None), self.window.getTextStyleAt('1.6'))
+        self.window.undoDocument()
+        self.assertEqual(highlighted, self.window.getTextStyleAt('1.6'))
+
+    def test_highlight_typing_and_rich_text_clipboard(self):
+        self.write_node('survey', 'Plain ')
+        self.window.populateNodeTree()
+        self.window.tryReadShowRTF(None)
+        editor = self.window.text
+        editor.mark_set('insert', 'end-1c')
+        with mock.patch.object(app.colorchooser, 'askcolor', return_value=((120, 230, 210), '#78e6d2')):
+            self.window.menus['format'].invoke('Highlight Color...')
+        self.window.insertTypedText('marked')
+        self.window.menus['format'].invoke('No Highlight')
+        self.window.insertTypedText(' normal')
+        self.assertIsNone(self.window.getTextStyleAt('1.13')['highlight'])
+
+        editor.tag_add('sel', '1.6', '1.12')
+        self.window.copyFromClipboard()
+        payload = next(data for data, kind in self.window.clip.set_calls if kind == self.window.clip.RTF_NO_OBJ)
+        self.assertIn(rb'\highlight1 marked', payload)
+        editor.tag_remove('sel', '1.0', 'end')
+        editor.mark_set('insert', 'end-1c')
+        with mock.patch.object(self.window.clip, 'get_clipboard', return_value=payload.decode('utf-8')):
+            self.window.pasteFromClipboard()
+        self.assertEqual('Plain marked normalmarked', editor.get('1.0', 'end-1c'))
+        self.assertEqual('#78e6d2', self.window.getTextStyleAt('1.19')['highlight'])
+
+        editor.mark_set('insert', '1.8')
+        self.window.updateToolbarStyleFromSelection()
+        self.window.menus['format'].invoke('No Highlight')
+        self.window.insertTypedText('X')
+        self.assertIsNone(self.window.getTextStyleAt('1.8')['highlight'])
+        self.assertEqual('#78e6d2', self.window.getTextStyleAt('1.9')['highlight'])
+
+    def test_standalone_ribbon_formats_new_typing_in_its_own_note(self):
+        self.assertTrue(self.window.formatting_ribbon.font_family.instate(['disabled']))
+        self.write_node('alpha', 'Alpha')
+        self.write_node('beta', 'Beta')
+        self.window.populateNodeTree()
+        tab = self.window.tryReadShowRTF(None)
+        self.window.selectNodePath('beta', open_document=False)
+        document = self.window.openSelectedNoteInNewWindow()
+
+        document.text.mark_set('insert', 'end-1c')
+        document.ribbon.toggles['italic'][0].invoke()
+        self.window.insertTypedText(' italic')
+
+        self.assertEqual('Beta italic', document.text.get('1.0', 'end-1c'))
+        self.assertTrue(self.window.getTextStyleAt('1.5')['italic'])
+        self.assertFalse(self.window.formatting_ribbon.toggles['italic'][0].instate(['selected']))
+        self.window.activateMainEditor()
+        self.assertIs(tab, self.window.active_document)
+        self.assertEqual('Alpha', tab.text.get('1.0', 'end-1c'))
 
     def test_font_menu_without_selection_sets_style_for_typed_text(self):
         self.window.text.insert("1.0", "Old ")
@@ -2452,6 +2966,7 @@ class TestRTFWindowFunctionality(unittest.TestCase):
             "font_family": "Arial",
             "font_size": 20,
             "color": "#ff0000",
+            "highlight": "#fff1a8",
             "bold": True,
             "italic": True,
             "underline": True,

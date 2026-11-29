@@ -21,15 +21,15 @@ class RTFParser:
             pos += 1
 
         if pos != len(self.rtf_text):
-            self._fail(pos, "unexpected content after root group")
+            raise self._error(pos, "unexpected content after root group")
 
         return tokens
 
     def _parse_group(self, pos, level):
         if level > 200:
-            self._fail(pos, "group nesting is too deep")
+            raise self._error(pos, "group nesting is too deep")
         if pos >= len(self.rtf_text) or self.rtf_text[pos] != "{":
-            self._fail(pos, "expected opening brace")
+            raise self._error(pos, "expected opening brace")
 
         pos += 1
         tokens = []
@@ -51,13 +51,13 @@ class RTFParser:
                 token, pos = self._parse_text(pos, level)
                 tokens.append(token)
 
-        self._fail(pos, "missing closing brace")
+        raise self._error(pos, "missing closing brace")
 
     def _parse_escape(self, pos, level):
         escaped_pos = pos + 1
 
         if escaped_pos >= len(self.rtf_text):
-            self._fail(pos, "dangling escape")
+            raise self._error(pos, "dangling escape")
 
         escaped = self.rtf_text[escaped_pos]
 
@@ -83,7 +83,7 @@ class RTFParser:
             value_end += 1
 
         digit_start = value_end
-        while value_end < len(self.rtf_text) and self.rtf_text[value_end].isdigit():
+        while value_end < len(self.rtf_text) and '0' <= self.rtf_text[value_end] <= '9':
             value_end += 1
 
         if value_end == digit_start:
@@ -91,7 +91,10 @@ class RTFParser:
         if value_end >= len(self.rtf_text) or self.rtf_text[value_end] != "?":
             return None
 
-        codepoint = int(self.rtf_text[value_start:value_end])
+        try:
+            codepoint = int(self.rtf_text[value_start:value_end])
+        except ValueError:
+            raise self._error(pos, 'invalid unicode escape') from None
         if codepoint < 0:
             # RTF stores signed 16-bit Unicode values in some producers.
             codepoint += 0x10000
@@ -99,7 +102,7 @@ class RTFParser:
         try:
             char = chr(codepoint)
         except ValueError:
-            self._fail(pos, f"invalid unicode escape {codepoint}")
+            raise self._error(pos, f"invalid unicode escape {codepoint}") from None
 
         return self._text_token(char, level), value_end + 1
 
@@ -116,7 +119,7 @@ class RTFParser:
             command_end += 1
 
         if command_end == command_start:
-            self._fail(pos, "expected command after escape")
+            raise self._error(pos, "expected command after escape")
 
         if (
             command_end < len(self.rtf_text)
@@ -137,7 +140,7 @@ class RTFParser:
         text_end = match.end() if match else pos
 
         if text_end == pos:
-            self._fail(pos, "expected text")
+            raise self._error(pos, "expected text")
 
         return self._text_token(self.rtf_text[pos:text_end], level), text_end
 
@@ -146,5 +149,6 @@ class RTFParser:
         # as command parameter data, preserving the previous parser contract.
         return ("TEXT" if level == 1 else "CMDPARAM", text)
 
-    def _fail(self, pos, message):
-        raise RTFParseError(f"{message} at position {pos}")
+    @staticmethod
+    def _error(pos, message) -> RTFParseError:
+        return RTFParseError(f"{message} at position {pos}")

@@ -95,6 +95,8 @@ Choose **Insert → Special Character...** to open a character picker. Symbols
 are grouped into categories including checkmarks, arrows, mathematical and
 currency symbols, Latin-1, and extended ASCII (CP437). Select a character and
 choose **Insert**, or double-click it, to add it at the text cursor.
+The **Recent symbols** row shows up to 12 distinct symbols you last inserted,
+newest first. It stays available when you change categories or restart SuperText.
 
 ## Horizontal lines
 
@@ -103,16 +105,37 @@ divider is placed on its own line, spans the full usable document width, and
 automatically resizes with the editor. Horizontal lines are preserved when a
 note is saved and reopened.
 
-## Format painter
+## Lists and checklists
+
+Use **Bullets** or **Checklist** in the ribbon, or choose the corresponding
+command from **Insert**. The command applies to the current line or all
+selected lines. Use the same command again to remove those list markers.
+
+Press **Enter** to add another item, or press **Enter** on an empty item to
+end the list. Click a checkbox to check or uncheck it, or press **Ctrl+Enter**
+(**Command+Enter** on macOS) on its line. The list markers and checkbox states
+are saved with the note and preserved when you copy the list text.
+
+## Formatting notes
+
+The ribbon above a note offers font family, size, bold, italic, underline,
+center alignment, and text color. Select text to format it, or choose a font,
+size, emphasis, or color at the cursor to format what you type next. The ribbon
+is available in tabs and in notes opened in their own windows.
+
+Use **Highlight → Choose Color…** in the ribbon to add a background color to
+selected text or to text you type next. **Highlight → No Highlight** removes
+that background color while keeping the text color. These commands are also
+available in the **Format** menu. Highlights are saved with the note.
 
 Choose **Format → Underline** or press **Ctrl+U** (**Command+U** on macOS) to
 toggle underlining for selected text, or for text typed at the cursor.
 
 Place the text cursor in formatted text and choose **Format → Format Painter**
 or press **Ctrl+Shift+C** (**Command+Shift+C** on macOS). The next text you
-highlight receives the same font, size, color, bold, italic, underline, and
-alignment styling. The painter applies once and then switches off; press
-**Escape** to cancel it without applying.
+highlight receives the same font, size, text color, highlight color, bold,
+italic, underline, and alignment styling. The painter switches off after one
+use. Press **Escape** to cancel it before applying the style.
 
 Tables can be copied in interoperable formats by right-clicking anywhere in a
 table and choosing **Copy Table as TSV** or **Copy Table as HTML**. Header
@@ -137,6 +160,19 @@ archived subtree to its original location.
 Restore refuses to overwrite an active note at the same path.
 
 ## Working with tabs
+
+Right-click a node and choose **Open Tree in New Tab** to focus on that node and
+its descendants. The tree tabs run across the top of the window, and each one
+keeps its own set of open note tabs. Switch back to **All Notes** to browse the
+full notebook. To close a focused tree, right-click its top tab and choose
+**Close Tree Tab**. SuperText prompts about unsaved edits in that tree.
+Tree tabs belong to the current notebook session.
+
+Choose **Open in New Window** from the **Nodes** menu or by right-clicking a
+note or tab. The window shows a single editable note. Use **Save** or
+**Ctrl+S** (**Command+S** on macOS) to save it. Opening the same note again
+brings its existing window forward.
+
 Double-clicking a note opens it in an editor tab, so several notes can remain
 open at the same time. A single click previews the note in the first (leftmost)
 tab without creating another tab. Selecting notes with the tree's arrow keys

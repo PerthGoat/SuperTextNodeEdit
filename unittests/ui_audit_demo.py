@@ -7,6 +7,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location('supertext_ui_audit', ROOT / '__main__.py')
+if spec is None or spec.loader is None:
+    raise RuntimeError('Could not load SuperText')
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 folder = ROOT / 'unittests' / 'artifacts' / 'audit-desktop'
@@ -45,7 +47,7 @@ def snapshot():
                             editor=rectangle(box['editor'])) for box in document.text.boxes.boxes.values()],
                 attachments=[dict(filename=a['filename'], opened_path=a.get('opened_path'),
                                   reference=a.reference) for a in document.embedded_files.values()],
-                tabs=[dict(name=d.relative_path, wrap=d.wrap_text) for d in window.open_documents_by_tab.values()])
+                tabs=[dict(name=d.relative_path, wrap=d.wrap_text) for d in window.open_documents.values()])
     (folder / 'observed-state.json').write_text(json.dumps(data, indent=2), encoding='utf-8')
     window.window.after(750, snapshot)
 
