@@ -497,6 +497,106 @@ class TestRTFWindowFunctionality(unittest.TestCase):
 
         self.assertIn("Reload from Disk", labels)
 
+    def test_open_notebook_prompts_before_replacing_tabs_and_tree(self):
+        first_note = self.write_node("alpha", "Alpha text")
+        second_note = self.write_node("beta", "Beta text")
+        self.window.populateNodeTree()
+        self.window.selectNodePath("alpha")
+        self.window.text.insert("end-1c", " edited")
+        self.window.selectNodePath("beta")
+        self.window.text.insert("end-1c", " edited")
+        tab_ids = self.window.editor_tabs.tabs()
+        self.window.showSearchDialog()
+        search_popup = self.window.search_popup
+
+        other = self.root / "Notebook [2026]"
+        other.mkdir()
+        (other / "gamma.rtf").write_text(self.window.RTF_HEADER + "Gamma text}", encoding="utf-8")
+        # A folder without a parent note does not form a branch of the tree.
+        (other / "unrelated").mkdir()
+        (other / "unrelated" / "document.rtf").write_text("unrelated", encoding="utf-8")
+        menu = self.window.menus["file"]
+        with mock.patch.object(app.filedialog, "askdirectory", return_value=str(other)):
+            with mock.patch.object(app.messagebox, "askyesnocancel", return_value=None):
+                menu.invoke("Open Notebook...")
+            self.assertEqual(tab_ids, self.window.editor_tabs.tabs())
+            self.assertEqual(str(self.node_dir), self.window._node_root_path())
+            self.assertIs(search_popup, self.window.search_popup)
+            self.assertNotIn("edited", first_note.read_text(encoding="utf-8"))
+
+            with mock.patch.object(app.messagebox, "askyesnocancel", return_value=True):
+                menu.invoke("Open Notebook...")
+
+        self.assertIn("Alpha text edited", first_note.read_text(encoding="utf-8"))
+        self.assertIn("Beta text edited", second_note.read_text(encoding="utf-8"))
+        self.assertIsNone(self.window.search_popup)
+        self.assertEqual(1, len(self.window.editor_tabs.tabs()))
+        self.assertEqual("", self.window.openFile)
+        self.assertEqual("", self.window.text.get("1.0", "end-1c"))
+        self.assertEqual("gamma", self.window.get_node_path(self.window.selected_node))
+        self.assertEqual(str(other), self.window.search_index.node_root)
+        self.assertEqual(str(other), self.window.archive_store.node_root)
+        self.assertEqual(str(self.node_dir), self.window.config_dict["constants"]["nodeDir"])
+        self.assertIn(str(other), self.window.window.title())
+
+    def test_default_notebook_persists_across_startup_with_separate_preferences(self):
+        self.write_node("alpha", "Original text")
+        self.window.populateNodeTree()
+        self.window.selectNodePath("alpha")
+        self.window.setDocumentTextWrapping(self.window.active_document, False)
+        self.window.setParentNoteOrder("", ["beta", "alpha"])
+        self.window.saveNoteOrdering()
+
+        other = self.root / "another notebook"
+        other.mkdir()
+        (other / "alpha.rtf").write_text(self.window.RTF_HEADER + "Other text}", encoding="utf-8")
+        menu = self.window.menus["file"]
+        with (
+            mock.patch.object(app.filedialog, "askdirectory", return_value=str(other)),
+            mock.patch.object(app.messagebox, "showinfo"),
+        ):
+            menu.invoke("Set Default Notebook...")
+
+        self.assertEqual(str(self.node_dir), self.window._node_root_path())
+        menu.invoke("Open Default Notebook")
+        self.window.selectNodePath("alpha")
+        self.assertEqual("Other text", self.window.text.get("1.0", "end-1c"))
+        self.assertTrue(self.window.active_document.wrap_text)
+        self.assertEqual({}, self.window.note_order)
+
+        self.window.window.destroy()
+        self.window = app.RTFWindow(
+            configFile=str(self.root / "rtfjournal.ini"), start_mainloop=False, start_worker=False,
+        )
+        self.window.window.withdraw()
+        self.window.processActionQueueItem()
+        self.assertEqual(str(other), self.window._node_root_path())
+        self.assertEqual("alpha", self.window.get_node_path(self.window.selected_node))
+        self.window.openNotebook(self.node_dir)
+        self.window.selectNodePath("alpha")
+        self.assertFalse(self.window.active_document.wrap_text)
+        self.assertEqual(["beta", "alpha"], self.window.note_order[""])
+
+    def test_pending_search_keeps_its_notebook_and_cannot_populate_a_new_dialog(self):
+        self.write_node("alpha", "Original text")
+        self.window.showSearchDialog()
+        self.window.search_query_var.set("original")
+        original_index = self.window.search_index
+        workers = []
+        with mock.patch.object(app.threading.Thread, "start", autospec=True, side_effect=workers.append):
+            self.window.startNoteSearch()
+
+        other = self.root / "other"
+        other.mkdir()
+        self.window.openNotebook(other)
+        self.window.showSearchDialog()
+        workers[0].run()
+        self.window.processActionQueueItem()
+
+        self.assertTrue(Path(original_index.db_path).exists())
+        self.assertFalse(Path(self.window.search_index.db_path).exists())
+        self.assertEqual((), self.window.search_results_tree.get_children())
+
     def test_tab_context_menu_includes_reload_from_disk(self):
         labels = [
             self.window.tab_context_menu.entrycget(index, "label")
@@ -698,6 +798,46 @@ class TestRTFWindowFunctionality(unittest.TestCase):
             [match.note_path for match in matches],
         )
         self.assertEqual(1, len(self.window.archive_store.list_archives()))
+
+    def test_search_and_archive_browser_open_the_matching_note_read_only(self):
+        self.write_node("parent", "Archived parent")
+        archived_path = self.write_node(Path("parent") / "child", r"Search phrase\par Full archived text")
+        record = self.window.archive_store.archive("parent")
+        self.write_node("current", "Active search phrase")
+        self.window.populateNodeTree()
+        self.window.selectNodePath("current")
+        opened_note = self.window.openFile
+
+        with mock.patch.object(app.threading.Thread, "start", autospec=True, side_effect=lambda worker: worker.run()):
+            self.window.showSearchDialog()
+            self.window.search_query_var.set("search phrase")
+            self.window.search_include_archived.set(True)
+            self.window.startNoteSearch()
+            self.window.processActionQueueItem()
+            tree = self.window.search_results_tree
+            active_row, archived_row = tree.get_children()
+            self.assertEqual("Active", tree.set(active_row, "source"))
+            self.assertEqual("Archived", tree.set(archived_row, "source"))
+            tree.selection_set(archived_row)
+            self.window.openSelectedSearchResult()
+
+            self.window.showArchiveDialog()
+            self.window.archive_query_var.set("search phrase")
+            self.window.startArchiveSearch()
+            self.window.processActionQueueItem()
+            self.window.openSelectedArchiveResult()
+
+        for parent in (self.window.search_popup, self.window.archive_popup):
+            popup, = (child for child in parent.winfo_children() if isinstance(child, tk.Toplevel))
+            preview, = (child for child in popup.winfo_children() if isinstance(child, app.ScrollableText))
+            self.assertEqual("Search phrase\nFull archived text", preview.get("1.0", "end-1c"))
+            self.assertEqual("disabled", preview.widget.cget("state"))
+
+        self.assertEqual(opened_note, self.window.openFile)
+        self.assertFalse(archived_path.exists())
+        self.assertEqual([record], self.window.archive_store.list_archives())
+        self.window.closeSearchDialog()
+        self.window.closeArchiveDialog()
 
     def test_node_context_menu_selects_right_clicked_node(self):
         self.write_node("alpha", "Alpha text")

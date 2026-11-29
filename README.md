@@ -32,6 +32,14 @@ integration is not implemented yet.
 Keyboard shortcuts use **Ctrl** on Windows/Linux and **Command** on macOS.
 Right-click menus also support the standard macOS **Control-click** gesture.
 
+## Opening notebooks
+
+A notebook is a directory containing SuperText notes. Use **File → Open
+Notebook...** to choose a directory and replace the current tree and tabs.
+SuperText prompts to save any open edits before switching. **File → Set
+Default Notebook...** saves the directory to open at startup. Use **File →
+Open Default Notebook** to switch to that directory during a session.
+
 ## Creating notes
 
 Use **Nodes → Add Root Node** to create a note at the top level of the node
@@ -48,7 +56,7 @@ change its position among notes under the same parent. The same commands are
 available by right-clicking a note. You can also press **Alt+Up/Down** on
 Windows and Linux, or **Option+Up/Down** on macOS.
 
-Manual order is saved per parent in the existing `rtfjournal.ini` file under
+Manual order is saved per notebook and parent in `rtfjournal.ini` under
 the optional `[note_order]` section. Notes that have not been ordered yet are
 shown alphabetically, so older config files continue to work without a
 migration.
@@ -63,6 +71,8 @@ Use **Edit → Search All Notes** or press **Ctrl+Shift+F** (**Command+Shift+F**
 on macOS) to search for a
 case-insensitive substring across every saved note. Double-click a result to
 open it, including notes in tree branches that have not been expanded yet.
+Enable **Include archived notes** to search compressed bundles as well.
+Opening an archived result shows the full note text in a read-only preview.
 
 Search uses an incremental SQLite n-gram index, so unchanged RTF files are not
 reparsed on every search. The hidden `.supertext-search.sqlite3` file beside the
@@ -121,8 +131,9 @@ notebook directory; the active copies are removed only after the new bundle
 passes an integrity check.
 
 Use **Nodes → Browse Archive...** to list or search the visible text and names
-of notes inside the compressed bundles. Select any matching row and choose
-**Restore Bundle** to return that archived subtree to its original location.
+of notes inside the compressed bundles. Double-click a result or choose
+**Open Note** to preview its text. Choose **Restore Bundle** to return the
+archived subtree to its original location.
 Restore refuses to overwrite an active note at the same path.
 
 ## Working with tabs

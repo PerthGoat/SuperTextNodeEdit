@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import zipfile
 
-from src.archive_store import ArchiveConflictError, NoteArchiveStore
+from src.archive_store import ArchiveConflictError, ArchiveError, NoteArchiveStore
 from src.search_index import NoteSearchIndex
 
 
@@ -56,6 +56,12 @@ class TestNoteArchiveStore(unittest.TestCase):
         )
         self.assertIn("searchable starship", results[0].snippet)
         self.assertEqual(record.archive_id, results[0].archive_id)
+        self.assertEqual(
+            "Launch the searchable starship in October",
+            self.store.read_note_text(record.archive_id, results[0].note_path),
+        )
+        self.assertFalse(child_note.exists())
+        self.assertTrue(archive_path.exists())
 
         restored_path = self.store.restore(record.archive_id)
 
@@ -70,6 +76,8 @@ class TestNoteArchiveStore(unittest.TestCase):
         )
         self.assertEqual(b"\x00\x01supporting-data", companion.read_bytes())
         self.assertEqual([], self.store.list_archives())
+        with self.assertRaises(ArchiveError):
+            self.store.read_note_text(record.archive_id, results[0].note_path)
 
     def test_empty_search_lists_each_archived_note(self):
         self.write_note("parent", "Parent")
@@ -87,6 +95,7 @@ class TestNoteArchiveStore(unittest.TestCase):
         self.write_note("alpha", "Archived version")
         record = self.store.archive("alpha")
         replacement = self.write_note("alpha", "Active replacement")
+        self.assertEqual("Archived version", self.store.read_note_text(record.archive_id, "alpha"))
 
         with self.assertRaises(ArchiveConflictError):
             self.store.restore(record.archive_id)

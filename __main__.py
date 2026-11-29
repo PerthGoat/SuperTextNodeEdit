@@ -48,6 +48,7 @@ from src.ascii_boxes import AsciiBoxes
 from src.archive_store import (
     ArchiveConflictError,
     ArchiveError,
+    ArchiveSearchResult,
     NoteArchiveStore,
 )
 
@@ -203,19 +204,14 @@ class RTFWindow:
         config_dict = configparser.ConfigParser(interpolation=None)
         config_dict.read(self.configFile, encoding='utf-8')
         self.config_dict = config_dict
-        self.note_order = self.loadNoteOrdering()
-        try:
-            wrapping = json.loads(config_dict.get('document_wrapping', 'documents', fallback='{}'))
-            self.wrap_preferences = {key: value for key, value in wrapping.items()
-                                     if isinstance(key, str) and isinstance(value, bool)}
-        except (ValueError, AttributeError):
-            self.wrap_preferences = {}
-        
-        # set up public variables to this class
-        self.RTF_HEADER = config_dict['constants']['RTF_HEADER'] + ' ' # read in RTF header
-        self.nodeDir = os.path.normpath(config_dict['constants']['nodeDir']) + os.sep # read in directory to hold RTF file tree
-        self.search_index = NoteSearchIndex(self.nodeDir)
-        self.archive_store = NoteArchiveStore(self.nodeDir)
+        constants = config_dict['constants']
+        self.RTF_HEADER = constants['RTF_HEADER'] + ' '
+        self.default_node_dir = os.path.abspath(constants['nodeDir'])
+        self.legacy_notebook_dir = os.path.abspath(
+            constants.get('legacy_node_dir', self.default_node_dir)
+        )
+        self.notebook_generation = 0
+        self.setActiveNotebook(self.default_node_dir)
         self.openFile = '' # holds the currently open file for easy saving etc.
         self.tkinter_imagelist = [] # tkinter has a garbage collector bug where images need to be kept in a list to prevent them being garbage collected
         self.embedded_images = {}
@@ -278,7 +274,7 @@ class RTFWindow:
     # main user interface
     def createTkinterWindow(self):
         self.window = tk.Tk()
-        self.window.title('SuperText \u2014 Node-Based Text Editor')
+        self.updateNotebookTitle()
         width = min(1200, self.window.winfo_screenwidth() - 40)
         height = min(650, self.window.winfo_screenheight() - 140)
         self.window.geometry(f'{width}x{height}')
@@ -381,7 +377,7 @@ class RTFWindow:
         self.window.bind_all('<Escape>', self.cancelNodeInteraction, add='+')
         
         # bind a callback for horizontal scroll adjustment
-        self.tree.bind('<<TreeviewSelect>>', lambda e: self.actionQueue.put(PrioritizedItem(3, lambda : self.treeOpenClose(e), "treeOpenClose")))
+        self.tree.bind('<<TreeviewSelect>>', lambda e: self.queueNotebookAction(3, self.treeOpenClose, e))
         # Delay a single-click preview long enough to distinguish it from a
         # double-click, which explicitly opens a separate tab.
         self.tree.bind('<ButtonRelease-1>', self.scheduleNodePreview, add='+')
@@ -405,9 +401,9 @@ class RTFWindow:
 
         # bind a callback for treeview open so that lazy loading is possible
         # this is lower priority than lazyUnload so then it always will run after lazyUnload if they are both in the queue
-        self.tree.bind('<<TreeviewOpen>>', lambda e: self.actionQueue.put(PrioritizedItem(2, lambda : self.lazyloadNodes(e), "lazyloadNodes")))
+        self.tree.bind('<<TreeviewOpen>>', lambda e: self.queueNotebookAction(2, self.lazyloadNodes, e))
         # treeview close is used to help save memory on lazy-load by clearing old stuff
-        self.tree.bind('<<TreeviewClose>>', lambda e: self.actionQueue.put(PrioritizedItem(1, lambda : self.lazyUnloadNodes(e), "lazyUnloadNodes")))
+        self.tree.bind('<<TreeviewClose>>', lambda e: self.queueNotebookAction(1, self.lazyUnloadNodes, e))
 
         # end file tree
         
@@ -444,9 +440,7 @@ class RTFWindow:
         # holds all of the node item ids
         self.item_ids : list = []
 
-        #self.populateNodeTree() # load nodes for file tree on startup
-        # add initial load for file tree nodes on startup
-        self.actionQueue.put(PrioritizedItem(0, self.populateNodeTree, "InitialPopulate"))
+        self.queueNotebookAction(0, self.populateNodeTree)
 
         # Tk widgets are not thread-safe, so queued UI work is drained from the
         # Tk event loop instead of a background thread.
@@ -1136,6 +1130,10 @@ class RTFWindow:
 
         file_menu = tk.Menu(menu_bar, tearoff=False)
         self.menus['file'] = file_menu
+        file_menu.add_command(label='Open Notebook...', command=self.chooseNotebook)
+        file_menu.add_command(label='Open Default Notebook', command=self.openDefaultNotebook)
+        file_menu.add_command(label='Set Default Notebook...', command=self.chooseDefaultNotebook)
+        file_menu.add_separator()
         file_menu.add_command(label='Save', accelerator=f'{primary}+S', command=self.saveRTF)
         file_menu.add_command(label='Save All', accelerator=f'{primary}+Shift+S', command=self.saveAllTabs)
         file_menu.add_command(
@@ -1374,7 +1372,9 @@ class RTFWindow:
             if not self.config_dict.has_section(section):
                 self.config_dict.add_section(section)
             self.wrap_preferences[self.normalizeNoteOrderPath(document.relative_path)] = document.wrap_text
-            self.config_dict.set(section, 'documents', json.dumps(self.wrap_preferences))
+            self.config_dict.set(
+                section, self.notebookPreferenceOption('documents'), json.dumps(self.wrap_preferences),
+            )
             self.saveNoteOrdering()
         if document is self.active_document:
             self.wrap_text_var.set(document.wrap_text)
@@ -1502,6 +1502,10 @@ class RTFWindow:
             command=self.startNoteSearch,
         )
         self.search_button.grid(row=0, column=1)
+        self.search_include_archived = tk.BooleanVar(master=popup, value=False)
+        ttk.Checkbutton(
+            search_frame, text='Include archived notes', variable=self.search_include_archived,
+        ).grid(row=0, column=2, padx=(12, 0))
 
         results_frame = ttk.Frame(popup, padding=(10, 0, 10, 6))
         results_frame.grid(row=1, column=0, sticky='nsew')
@@ -1510,14 +1514,16 @@ class RTFWindow:
 
         self.search_results_tree = ttk.Treeview(
             results_frame,
-            columns=('node', 'context'),
+            columns=('node', 'source', 'context'),
             show='headings',
             selectmode='browse',
         )
         self.search_results_tree.heading('node', text='Node')
+        self.search_results_tree.heading('source', text='Source')
         self.search_results_tree.heading('context', text='Matching text')
         self.search_results_tree.column('node', width=240, stretch=False)
-        self.search_results_tree.column('context', width=520, stretch=True)
+        self.search_results_tree.column('source', width=90, stretch=False)
+        self.search_results_tree.column('context', width=430, stretch=True)
         self.search_results_tree.grid(row=0, column=0, sticky='nsew')
         result_scrollbar = ttk.Scrollbar(
             results_frame,
@@ -1585,15 +1591,23 @@ class RTFWindow:
 
         worker = threading.Thread(
             target=self._runNoteSearch,
-            args=(query, generation),
+            args=(
+                query,
+                generation,
+                self.search_index,
+                self.archive_store if self.search_include_archived.get() else None,
+            ),
             daemon=True,
         )
         worker.start()
         return 'break'
 
-    def _runNoteSearch(self, query, generation):
+    def _runNoteSearch(self, query, generation, search_index, archive_store):
+        archived_results = []
         try:
-            stats, results = self.search_index.refresh_and_search(query)
+            stats, results = search_index.refresh_and_search(query)
+            if archive_store is not None:
+                archived_results = archive_store.search(query)
             error = None
         except Exception as exc:
             stats, results = None, []
@@ -1609,13 +1623,14 @@ class RTFWindow:
                     generation,
                     stats,
                     results,
+                    archived_results,
                     error,
                 ),
                 "showNoteSearchResults",
             )
         )
 
-    def _showNoteSearchResults(self, query, generation, stats, results, error):
+    def _showNoteSearchResults(self, query, generation, stats, results, archived_results, error):
         if generation != self.search_generation or self.search_popup is None:
             return None
 
@@ -1624,22 +1639,27 @@ class RTFWindow:
             self.search_status_var.set(f'Search failed: {error}')
             return None
 
-        for result in results:
+        for result in [*results, *archived_results]:
+            archived = isinstance(result, ArchiveSearchResult)
             item = self.search_results_tree.insert(
                 '',
                 'end',
-                values=(result.path, result.snippet),
+                values=(
+                    result.note_path if archived else result.path,
+                    'Archived' if archived else 'Active',
+                    result.snippet,
+                ),
             )
-            self.search_results[item] = result.path
+            self.search_results[item] = result
 
-        count = len(results)
-        suffix = '' if count != 200 else ' (first 200)'
+        count = len(results) + len(archived_results)
+        suffix = ' (first 200 per source)' if 200 in (len(results), len(archived_results)) else ''
         indexed = stats['updated']
         index_note = f' Indexed {indexed} changed note(s).' if indexed else ''
         self.search_status_var.set(
             f'{count} match(es) for \u201c{query}\u201d{suffix}.{index_note}'
         )
-        if results:
+        if count:
             first = self.search_results_tree.get_children()[0]
             self.search_results_tree.selection_set(first)
             self.search_results_tree.focus(first)
@@ -1649,9 +1669,11 @@ class RTFWindow:
         selection = self.search_results_tree.selection()
         if not selection:
             return None
-        path = self.search_results.get(selection[0])
-        if path is not None:
-            self.selectNodePath(path)
+        result = self.search_results.get(selection[0])
+        if isinstance(result, ArchiveSearchResult):
+            self.openArchivedNote(result, self.search_popup)
+        elif result is not None:
+            self.selectNodePath(result.path)
         return 'break'
 
     def showArchiveDialog(self):
@@ -1715,11 +1737,11 @@ class RTFWindow:
         self.archive_results_tree.configure(yscrollcommand=scrollbar.set)
         self.archive_results_tree.bind(
             '<Double-1>',
-            lambda _event: self.restoreSelectedArchive(),
+            lambda _event: self.openSelectedArchiveResult(),
         )
         self.archive_results_tree.bind(
             '<Return>',
-            lambda _event: self.restoreSelectedArchive(),
+            lambda _event: self.openSelectedArchiveResult(),
         )
 
         footer = ttk.Frame(popup, padding=(10, 0, 10, 10))
@@ -1735,14 +1757,19 @@ class RTFWindow:
         )
         ttk.Button(
             footer,
+            text='Open Note',
+            command=self.openSelectedArchiveResult,
+        ).grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(
+            footer,
             text='Restore Bundle',
             command=self.restoreSelectedArchive,
-        ).grid(row=0, column=1, padx=(8, 0))
+        ).grid(row=0, column=2, padx=(8, 0))
         ttk.Button(
             footer,
             text='Close',
             command=self.closeArchiveDialog,
-        ).grid(row=0, column=2, padx=(8, 0))
+        ).grid(row=0, column=3, padx=(8, 0))
 
         self.archive_search_entry.bind(
             '<Return>',
@@ -1772,15 +1799,15 @@ class RTFWindow:
 
         worker = threading.Thread(
             target=self._runArchiveSearch,
-            args=(query, generation),
+            args=(query, generation, self.archive_store),
             daemon=True,
         )
         worker.start()
         return 'break'
 
-    def _runArchiveSearch(self, query, generation):
+    def _runArchiveSearch(self, query, generation, archive_store):
         try:
-            results = self.archive_store.search(query)
+            results = archive_store.search(query)
             error = None
         except Exception as exc:
             results = []
@@ -1818,7 +1845,7 @@ class RTFWindow:
                     result.snippet,
                 ),
             )
-            self.archive_results[item] = result.archive_id
+            self.archive_results[item] = result
 
         count = len(results)
         suffix = '' if count != 200 else ' (first 200)'
@@ -1833,22 +1860,47 @@ class RTFWindow:
             self.archive_results_tree.focus(first)
         return None
 
-    def restoreSelectedArchive(self):
+    def selectedArchiveResult(self):
         selection = self.archive_results_tree.selection()
-        if not selection:
+        return self.archive_results.get(selection[0]) if selection else None
+
+    def openSelectedArchiveResult(self):
+        result = self.selectedArchiveResult()
+        if result is not None:
+            self.openArchivedNote(result, self.archive_popup)
+        return 'break'
+
+    def openArchivedNote(self, result, parent):
+        try:
+            contents = self.archive_store.read_note_text(result.archive_id, result.note_path)
+        except ArchiveError as exc:
+            messagebox.showerror('Could not open archived note', str(exc), parent=parent)
             return None
-        archive_id = self.archive_results.get(selection[0])
-        if archive_id is None:
+
+        popup = tk.Toplevel(parent)
+        path = ' \u203a '.join(decode_filename(part) for part in Path(result.note_path).parts)
+        popup.title(f'Archived note \u2014 {path}')
+        popup.geometry('720x500')
+        popup.transient(parent)
+        preview = ScrollableText(popup, font=self.tkinter_font, padx=10, pady=8)
+        preview.pack(fill='both', expand=True, padx=10, pady=10)
+        preview.insert('1.0', contents)
+        preview.configure(state='disabled')
+        ttk.Button(popup, text='Close', command=popup.destroy).pack(anchor='e', padx=10, pady=(0, 10))
+        popup.bind('<Escape>', lambda _event: popup.destroy() or 'break')
+        preview.focus_set()
+
+    def restoreSelectedArchive(self):
+        result = self.selectedArchiveResult()
+        if result is None:
             return None
-        values = self.archive_results_tree.item(selection[0], 'values')
-        archived_root = values[1]
         if not messagebox.askyesno(
             'Restore archived notes?',
-            f'Restore "{archived_root}" and all notes archived with it?',
+            f'Restore "{result.archived_path}" and all notes archived with it?',
         ):
             return None
         try:
-            restored_path = self.archive_store.restore(archive_id)
+            restored_path = self.archive_store.restore(result.archive_id)
         except ArchiveConflictError as exc:
             messagebox.showerror('Restore conflict', str(exc))
             return None
@@ -2109,6 +2161,134 @@ class RTFWindow:
     def _node_root_path(self):
         return os.path.abspath(os.path.normpath(self.nodeDir))
 
+    def setActiveNotebook(self, directory):
+        self.nodeDir = os.path.join(directory, '')
+        self.search_index = NoteSearchIndex(directory)
+        self.archive_store = NoteArchiveStore(directory)
+        self.note_order = self.loadNoteOrdering()
+        raw_wrapping = self.config_dict.get(
+            'document_wrapping', self.notebookPreferenceOption('documents'), fallback='{}',
+        )
+        try:
+            wrapping = json.loads(raw_wrapping)
+        except ValueError:
+            wrapping = {}
+        self.wrap_preferences = {
+            key: value for key, value in wrapping.items() if isinstance(value, bool)
+        } if isinstance(wrapping, dict) else {}
+
+    def updateNotebookTitle(self):
+        self.window.title(f'SuperText \u2014 {self._node_root_path()}')
+
+    def chooseNotebook(self):
+        directory = filedialog.askdirectory(
+            parent=self.window,
+            title='Open Notebook',
+            initialdir=self._node_root_path(),
+            mustexist=True,
+        )
+        if directory:
+            self.openNotebook(directory)
+
+    def openDefaultNotebook(self):
+        return self.openNotebook(self.default_node_dir)
+
+    def chooseDefaultNotebook(self):
+        directory = filedialog.askdirectory(
+            parent=self.window,
+            title='Set Default Notebook',
+            initialdir=self.default_node_dir,
+            mustexist=True,
+        )
+        if not directory:
+            return None
+
+        directory = os.path.abspath(directory)
+        constants = self.config_dict['constants']
+        previous_default = constants['nodeDir']
+        bind_legacy_preferences = 'legacy_node_dir' not in constants
+        if bind_legacy_preferences:
+            constants['legacy_node_dir'] = self.legacy_notebook_dir
+        constants['nodeDir'] = directory
+        try:
+            self.writeConfig()
+        except OSError as exc:
+            constants['nodeDir'] = previous_default
+            if bind_legacy_preferences:
+                del constants['legacy_node_dir']
+            messagebox.showerror('Could not set default notebook', str(exc), parent=self.window)
+            return None
+
+        self.default_node_dir = directory
+        messagebox.showinfo(
+            'Default notebook saved',
+            f'SuperText will open this notebook at startup.\n\n{directory}',
+            parent=self.window,
+        )
+        return 'break'
+
+    def openNotebook(self, directory):
+        directory = os.path.abspath(directory)
+        if os.path.normcase(directory) == os.path.normcase(self._node_root_path()):
+            return 'break'
+        try:
+            with os.scandir(directory):
+                pass
+        except OSError as exc:
+            messagebox.showerror('Could not open notebook', str(exc), parent=self.window)
+            return None
+
+        self.syncOpenedAttachments()
+        if any(doc.path and doc.text.edit_modified() for doc in self.open_documents_by_tab.values()):
+            save_changes = messagebox.askyesnocancel(
+                'Save changes?',
+                'Save changes to open notes before switching notebooks?',
+                parent=self.window,
+            )
+            if save_changes is None or (save_changes and self.saveModifiedDocuments() is None):
+                return None
+
+        self.notebook_generation += 1
+        self.cancelPendingNodePreview()
+        self.cancelFormatPainter()
+        self.cancelMoveNode()
+        self.cancelInlineRename()
+        self.ignore_next_tree_release = False
+        self.killUIPopup()
+        self.closeSearchDialog()
+        self.closeArchiveDialog()
+        if self.document_find is not None and self.document_find.exists():
+            self.document_find.close()
+        self.document_find = None
+        for tab_id in self.editor_tabs.tabs():
+            self.closeDocumentTab(tab_id, force=True, create_placeholder=False)
+
+        self.setActiveNotebook(directory)
+        self.activateDocument(self.createDocumentTab())
+        self.populateNodeTree()
+        self.treeOpenClose(None)
+        self.tree.widget.xview_moveto(0)
+        self.tree.widget.yview_moveto(0)
+        self.updateNotebookTitle()
+        return 'break'
+
+    def queueNotebookAction(self, priority, callback, *args):
+        generation = self.notebook_generation
+
+        def run():
+            if self.notebook_generation == generation:
+                callback(*args)
+
+        self.actionQueue.put(PrioritizedItem(priority, run, callback.__name__))
+
+    def notebookPreferenceOption(self, option):
+        """Keep the original notebook's INI keys and scope other notebooks by path."""
+        root = os.path.normcase(self._node_root_path())
+        if root == os.path.normcase(self.legacy_notebook_dir):
+            return option
+        root_key = hashlib.sha256(os.fsencode(root)).hexdigest()
+        return f'{option}-{root_key}'
+
     def normalizeNoteOrderPath(self, relative_path):
         """Use portable forward-slash keys for parent paths in the config."""
         normalized = os.path.normpath(str(relative_path or ''))
@@ -2118,7 +2298,9 @@ class RTFWindow:
 
     def loadNoteOrdering(self):
         """Load per-parent sibling lists, ignoring malformed optional data."""
-        raw_order = self.config_dict.get('note_order', 'parents', fallback='{}')
+        raw_order = self.config_dict.get(
+            'note_order', self.notebookPreferenceOption('parents'), fallback='{}',
+        )
         try:
             stored_order = json.loads(raw_order)
         except (TypeError, ValueError):
@@ -2149,10 +2331,12 @@ class RTFWindow:
         }
         self.config_dict.set(
             'note_order',
-            'parents',
+            self.notebookPreferenceOption('parents'),
             json.dumps(stored_order, ensure_ascii=False, separators=(',', ':')),
         )
+        self.writeConfig()
 
+    def writeConfig(self):
         config_directory = os.path.dirname(self.configFile) or os.curdir
         descriptor, temporary_path = tempfile.mkstemp(
             prefix='.supertext-',
@@ -2214,7 +2398,7 @@ class RTFWindow:
         )
         names = [
             os.path.splitext(os.path.basename(path))[0]
-            for path in glob.glob(os.path.join(parent_directory, '*.rtf'))
+            for path in glob.glob(os.path.join(glob.escape(parent_directory), '*.rtf'))
         ]
         return self.orderedNoteNames(parent_path, names)
 
@@ -6376,23 +6560,25 @@ class RTFWindow:
         document.text.focus_set()
         return 'break'
 
-    def saveAllTabs(self, event=None):
+    def saveModifiedDocuments(self):
+        self.syncOpenedAttachments()
         original_document = self.active_document
-        self.captureActiveDocumentState()
         saved_count = 0
-        for document in list(self.open_documents_by_tab.values()):
-            if not document.path:
-                continue
-            document.dirty = bool(document.text.edit_modified())
-            self.activateDocument(document)
-            if document.dirty:
+        try:
+            for document in self.open_documents_by_tab.values():
+                if not document.path or not document.text.edit_modified():
+                    continue
+                self.activateDocument(document)
                 if not self.writeCurrentDocument(show_confirmation=False):
-                    if original_document is not None:
-                        self.activateDocument(original_document)
-                    return 'break'
+                    return None
                 saved_count += 1
-        if original_document is not None:
-            self.activateDocument(original_document)
+        finally:
+            if original_document is not None:
+                self.activateDocument(original_document)
+        return saved_count
+
+    def saveAllTabs(self, event=None):
+        saved_count = self.saveModifiedDocuments()
         if saved_count:
             messagebox.showinfo('Saved files', f'Saved {saved_count} open note(s).')
         return 'break'
@@ -6503,7 +6689,9 @@ class RTFWindow:
             for key, value in self.wrap_preferences.items()
         }
         if self.config_dict.has_section('document_wrapping'):
-            self.config_dict.set('document_wrapping', 'documents', json.dumps(self.wrap_preferences))
+            self.config_dict.set(
+                'document_wrapping', self.notebookPreferenceOption('documents'), json.dumps(self.wrap_preferences),
+            )
 
         for document in list(self.open_documents_by_tab.values()):
             if not document.path:
@@ -7026,8 +7214,12 @@ class RTFWindow:
             self.item_ids.remove(int(c.split('_')[1]))
 
         self.tree.delete(*self.tree.get_children(currentNode)) # clear current tree
-        files = glob.glob(os.path.join(startPath, '*.rtf'))
-        files_second_level = glob.glob(os.path.join(startPath, '**', '*.rtf'))
+        files = glob.glob(os.path.join(glob.escape(startPath), '*.rtf'))
+        files_second_level = [
+            child
+            for path in files
+            for child in glob.glob(os.path.join(glob.escape(os.path.splitext(path)[0]), '*.rtf'))
+        ]
         files = files + files_second_level
         
         files = [os.path.relpath(os.path.abspath(os.path.normpath(x)), self._node_root_path()) for x in files]

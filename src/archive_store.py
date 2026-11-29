@@ -81,18 +81,22 @@ class NoteArchiveStore:
     def _manifest_from_zip(self, archive_path):
         try:
             with zipfile.ZipFile(archive_path, "r") as archive:
-                manifest = json.loads(
-                    archive.read(self.MANIFEST_NAME).decode("utf-8")
-                )
-        except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+                return self._read_manifest(archive)
+        except (OSError, zipfile.BadZipFile) as exc:
             raise ArchiveError(
                 f"Could not read archive {os.path.basename(archive_path)}."
             ) from exc
 
-        if manifest.get("format_version") != self.FORMAT_VERSION:
+    def _read_manifest(self, archive):
+        try:
+            manifest = json.loads(archive.read(self.MANIFEST_NAME).decode("utf-8"))
+        except (KeyError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+            raise ArchiveError("Could not read the archive manifest.") from exc
+
+        if not isinstance(manifest, dict) or manifest.get("format_version") != self.FORMAT_VERSION:
             raise ArchiveError("This archive uses an unsupported format version.")
         required = {"archive_id", "original_path", "archived_at", "note_paths"}
-        if not required.issubset(manifest):
+        if not required.issubset(manifest) or not isinstance(manifest["note_paths"], list):
             raise ArchiveError("The archive manifest is incomplete.")
         return manifest
 
@@ -241,8 +245,8 @@ class NoteArchiveStore:
         for record in self.list_archives():
             archive_path = os.path.join(self.archive_dir, record.archive_id + ".zip")
             try:
-                manifest = self._manifest_from_zip(archive_path)
                 with zipfile.ZipFile(archive_path, "r") as archive:
+                    manifest = self._read_manifest(archive)
                     for stored_note_path in manifest["note_paths"]:
                         member = self._zip_path(stored_note_path) + ".rtf"
                         note_path = self._local_path(stored_note_path)
@@ -275,6 +279,27 @@ class NoteArchiveStore:
                 continue
         return results
 
+    def _archive_path(self, archive_id):
+        if not archive_id or os.path.basename(archive_id) != archive_id:
+            raise ArchiveError("Invalid archive identifier.")
+        return os.path.join(self.archive_dir, archive_id + ".zip")
+
+    def read_note_text(self, archive_id, note_path):
+        """Read a single archived note's visible text directly from its ZIP."""
+        archive_path = self._archive_path(archive_id)
+        relative_path, _ = self._relative_node_path(note_path)
+        stored_path = self._zip_path(relative_path)
+        try:
+            with zipfile.ZipFile(archive_path, "r") as archive:
+                manifest = self._read_manifest(archive)
+                if manifest["archive_id"] != archive_id:
+                    raise ArchiveError("The archive identifier does not match its manifest.")
+                if stored_path not in manifest["note_paths"]:
+                    raise ArchiveError("This note is missing from the archive.")
+                return rtf_to_plain_text(self._read_rtf(archive, stored_path + ".rtf"))
+        except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+            raise ArchiveError("Could not read the archived note.") from exc
+
     @staticmethod
     def _safe_member_path(staging_dir, member):
         member = member.replace("/", os.sep)
@@ -288,9 +313,7 @@ class NoteArchiveStore:
 
     def restore(self, archive_id):
         """Restore one archived subtree to its original location."""
-        if not archive_id or os.path.basename(archive_id) != archive_id:
-            raise ArchiveError("Invalid archive identifier.")
-        archive_path = os.path.join(self.archive_dir, archive_id + ".zip")
+        archive_path = self._archive_path(archive_id)
         manifest = self._manifest_from_zip(archive_path)
         if manifest["archive_id"] != archive_id:
             raise ArchiveError("The archive identifier does not match its manifest.")
