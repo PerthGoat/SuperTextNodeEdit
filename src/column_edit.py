@@ -4,7 +4,7 @@ from tkinter import font
 
 
 class ColumnEditor:
-    def __init__(self, text):
+    def __init__(self, text, root):
         self.text = text
         self.rectangle = None
         self.anchor = None
@@ -15,28 +15,32 @@ class ColumnEditor:
         text.tag_configure(self.tag, background='#c7e1ff', underline=True)
         binding = f'ColumnEditor:{text}'
         text.bindtags((binding,) + text.bindtags())
-        text.bind_class(binding, '<Alt-Button-1>', self.begin)
-        text.bind_class(binding, '<Alt-B1-Motion>', self.drag)
-        text.bind_class(binding, '<Alt-ButtonRelease-1>', lambda e: 'break')
-        text.bind_class(binding, '<Button-1>', self.click)
-        text.bind_class(binding, '<B1-Motion>', self.motion)
-        text.bind_class(binding, '<KeyPress>', self.key)
-        text.bind_class(binding, '<<Paste>>', self.paste)
-        text.bind_class(binding, '<<Copy>>', self.copy)
-        text.bind_class(binding, '<<Cut>>', self.cut)
+        # Class bindings live on the Tk interpreter, beyond the text widget.
+        self.root = root
         self.binding = binding
+        self.commands = {
+            sequence: root.bind_class(binding, sequence, callback)
+            for sequence, callback in (
+                ('<Alt-Button-1>', self.begin), ('<Alt-B1-Motion>', self.drag),
+                ('<Alt-ButtonRelease-1>', lambda e: 'break'),
+                ('<Button-1>', self.click), ('<B1-Motion>', self.motion),
+                ('<KeyPress>', self.key), ('<<Paste>>', self.paste),
+                ('<<Copy>>', self.copy), ('<<Cut>>', self.cut),
+            )
+        }
 
     def destroy(self):
         if self.after_id:
             self.text.after_cancel(self.after_id)
             self.after_id = None
-        for sequence in self.text.bind_class(self.binding):
-            self.text.unbind_class(self.binding, sequence)
-        # bind_class registers Python callbacks on this widget; its destroy()
-        # releases those Tcl commands along with its regular bindings.
+        for sequence, command in self.commands.items():
+            self.root.unbind_class(self.binding, sequence)
+            self.root.deletecommand(command)
+        self.commands.clear()
 
     def clear(self):
         self.rectangle = None
+        self.anchor = None
         for caret in self.carets:
             caret.destroy()
         self.carets.clear()
@@ -98,13 +102,15 @@ class ColumnEditor:
         self.text.tag_remove('sel', '1.0', 'end')
         self.text.tag_remove(self.tag, '1.0', 'end')
         top, bottom, left, right = self.bounds()
+        cell = None
         for row in range(top, bottom + 1):
             self.text.tag_add(self.tag, f'{row}.{left}', f'{row}.{max(right, left + 1)}')
             if left == right:
                 length = int(self.text.index(f'{row}.end').split('.')[1])
                 bbox = self.text.bbox(f'{row}.{left}')
                 if bbox:
-                    cell = max(1, font.Font(font=self.text.cget('font')).measure('0'))
+                    if cell is None:
+                        cell = max(1, font.Font(font=self.text.cget('font')).measure('0'))
                     caret = tk.Frame(self.text, background='#1665ae', width=2, height=bbox[3])
                     caret.place(x=bbox[0] + max(0, left - length) * cell, y=bbox[1])
                     self.carets.append(caret)

@@ -39,7 +39,10 @@ from PIL import Image, ImageTk, ImageGrab
 # scrollable textboxes
 from src.uicomponents import FormattingRibbon, ScrollableText, ScrollableTreeView
 # RTF parsing
-from src.RTFParser import RTFParseError, RTFParser
+from src.RTFParser import (
+    RTFParseError, RTFParser, decode_ascii_box, find_group, first_command,
+    flatten_tokens, group_value,
+)
 from src.search_index import NoteSearchIndex
 from src.attachments import Attachment, atomic_write, allow_current_user, BLOB_NAME
 from src.column_edit import ColumnEditor
@@ -594,6 +597,7 @@ class RTFWindow:
         editor.bind('<Configure>', self.scheduleTableLayoutRefresh, add='+')
         editor.bind('<Configure>', self.scheduleHorizontalRuleLayoutRefresh, add='+')
         editor.bind('<Motion>', self.updateImageResizeCursor, add='+')
+        editor.bind('<ButtonPress-1>', self.clickHyperlink, add='+')
         editor.bind('<ButtonPress-1>', self.clickChecklistItem, add='+')
         editor.bind('<ButtonPress-1>', self.beginImageResize, add='+')
         editor.bind('<B1-Motion>', self.dragImageResize, add='+')
@@ -684,7 +688,7 @@ class RTFWindow:
         # opened.
         editor.configure(state='normal' if path else 'disabled')
         self.bindTextEditor(editor)
-        editor.columns = ColumnEditor(editor.widget)
+        editor.columns = ColumnEditor(editor.widget, self.window)
         editor.boxes = AsciiBoxes(editor.widget, lambda: editor.edit_modified(True))
         def refresh_view():
             editor.boxes.schedule()
@@ -2983,11 +2987,7 @@ class RTFWindow:
         return tag
 
     def getTextStyleAt(self, index):
-        style = self.defaultTextStyle()
-        for tag in self.text.tag_names(index):
-            if tag in self.style_tags:
-                style.update(self.style_tags[tag])
-        return style
+        return self.currentDumpStyle(self.text.tag_names(index))
 
     def indexHasAlignmentPadding(self, index):
         return any(
@@ -3080,21 +3080,16 @@ class RTFWindow:
 
     def centeredLineContentWidth(self, line_start, line_end):
         width = 0
-        current = line_start
         font_cache = {}
-        while self.text.compare(current, '<', line_end):
-            next_index = self.text.index(f'{current}+1c')
-            if self.indexHasAlignmentPadding(current):
-                current = next_index
+        # Tk splits text at tag changes. Measure each run in one call.
+        for kind, content, index in self.text.dump(line_start, line_end, text=True, tag=True):
+            if kind != 'text' or self.indexHasAlignmentPadding(index):
                 continue
-
-            char = self.text.get(current, next_index)
-            style = self.getTextStyleAt(current)
+            style = self.getTextStyleAt(index)
             key = self._style_key(style)
             if key not in font_cache:
                 font_cache[key] = self.textStyleFont(style)
-            width += font_cache[key].measure(char)
-            current = next_index
+            width += font_cache[key].measure(content)
         return width
 
     def centeredLinePadding(self, line_start, line_end, text_width):
@@ -3103,32 +3098,35 @@ class RTFWindow:
         padding_width = max(0, (text_width - content_width) // 2)
         return ' ' * (padding_width // space_width)
 
-    def lineHasCenteredText(self, line_start, line_end):
-        current = line_start
-        while self.text.compare(current, '<', line_end):
-            if self.getTextStyleAt(current).get("alignment") == "center":
-                return True
-            current = self.text.index(f'{current}+1c')
-        return False
-
-    def hasCenteredStyleRanges(self):
-        return any(
-            style.get("alignment") == "center" and self.text.tag_ranges(tag)
-            for tag, style in self.style_tags.items()
-        )
+    def centeredLines(self):
+        """Locate centered paragraphs without scanning unrelated text on each key."""
+        lines = set()
+        for tag, style in self.style_tags.items():
+            if style.get('alignment') != 'center':
+                continue
+            ranges = self.text.tag_ranges(tag)
+            for start, finish in zip(ranges[::2], ranges[1::2]):
+                first = int(str(start).split('.')[0])
+                last, column = map(int, str(finish).split('.'))
+                lines.update(range(first, last + (column > 0)))
+        return lines
 
     def isAlignmentPaddingTag(self, tag):
         return tag.startswith(self.ALIGNMENT_TAG_PREFIX)
 
-    def removeCenteredTextPadding(self):
-        for tag in list(self.text.tag_names()):
+    def removeCenteredTextPadding(self, keep_lines=()):
+        for tag in self.text.tag_names():
             if not self.isAlignmentPaddingTag(tag):
                 continue
 
-            ranges = list(self.text.tag_ranges(tag))
+            ranges = self.text.tag_ranges(tag)
+            if len(ranges) == 2:
+                line, column = map(int, str(ranges[0]).split('.'))
+                if column == 0 and line in keep_lines and tag == f'{self.ALIGNMENT_TAG_PREFIX}{line}':
+                    continue
             for start, finish in reversed(list(zip(ranges[0::2], ranges[1::2]))):
                 self.text.delete(start, finish)
-            self.text.tag_remove(tag, '1.0', 'end')
+            self.text.tag_delete(tag)
 
     def centeredLinePaddingRange(self, line_start):
         for tag in self.text.tag_names(line_start):
@@ -3140,15 +3138,6 @@ class RTFWindow:
                 return tag, ranges[0], ranges[1]
 
         return None, None, None
-
-    def removeCenteredLinePadding(self, line_start):
-        tag, start, finish = self.centeredLinePaddingRange(line_start)
-        if tag is None:
-            return None
-
-        self.text.delete(start, finish)
-        self.text.tag_remove(tag, '1.0', 'end')
-        return None
 
     def setCenteredLinePadding(self, line_start, padding, tag):
         existing_tag, start, finish = self.centeredLinePaddingRange(line_start)
@@ -3198,34 +3187,15 @@ class RTFWindow:
         self.cancelScheduledCenteredTextLayoutRefresh()
         was_modified = bool(self.text.edit_modified())
 
-        if not self.hasCenteredStyleRanges():
-            self.removeCenteredTextPadding()
-            self.text.edit_modified(was_modified)
-            return None
-
-        self.text.update_idletasks()
-        text_width = max(1, self.text.winfo_width() - 6)
-        last_line = int(self.text.index('end-1c').split('.')[0])
-        refreshed_padding_tags = set()
-
-        for line_number in range(1, last_line + 1):
-            line_start = f'{line_number}.0'
-            line_end = f'{line_number}.end'
-            if not self.lineHasCenteredText(line_start, line_end):
-                self.removeCenteredLinePadding(line_start)
-                continue
-
-            padding = self.centeredLinePadding(line_start, line_end, text_width)
-            tag = f'{self.ALIGNMENT_TAG_PREFIX}{line_number}'
-            refreshed_padding_tags.add(tag)
-            self.setCenteredLinePadding(line_start, padding, tag)
-
-        for tag in list(self.text.tag_names()):
-            if self.isAlignmentPaddingTag(tag) and tag not in refreshed_padding_tags:
-                ranges = list(self.text.tag_ranges(tag))
-                for start, finish in reversed(list(zip(ranges[0::2], ranges[1::2]))):
-                    self.text.delete(start, finish)
-                self.text.tag_remove(tag, '1.0', 'end')
+        lines = self.centeredLines()
+        self.removeCenteredTextPadding(keep_lines=lines)
+        if lines:
+            self.text.update_idletasks()
+            text_width = max(1, self.text.winfo_width() - 6)
+            for line in sorted(lines):
+                start, end = f'{line}.0', f'{line}.end'
+                padding = self.centeredLinePadding(start, end, text_width) if self.text.compare(start, '<', end) else ''
+                self.setCenteredLinePadding(start, padding, f'{self.ALIGNMENT_TAG_PREFIX}{line}')
 
         self.text.edit_modified(was_modified)
         return None
@@ -4000,21 +3970,6 @@ class RTFWindow:
         }
         self.hyperlink_tags[tag] = link
         self.text.tag_configure(tag, foreground='#0563c1', underline=True)
-        self.text.tag_bind(
-            tag,
-            '<Enter>',
-            lambda _event: self.configureTextCursor(self.HYPERLINK_CURSOR),
-        )
-        self.text.tag_bind(
-            tag,
-            '<Leave>',
-            lambda _event: self.configureTextCursor(self.TEXT_CURSOR),
-        )
-        self.text.tag_bind(
-            tag,
-            '<Button-1>',
-            lambda _event, link_tag=tag: self.activateHyperlinkTag(link_tag),
-        )
         return tag
 
     def applyHyperlinkToRange(self, start, finish, kind, target):
@@ -4031,11 +3986,13 @@ class RTFWindow:
         self.markCurrentDocumentModified()
         return tag
 
-    def activateHyperlinkTag(self, tag):
-        link = self.hyperlink_tags.get(tag)
-        if link is None:
-            return 'break'
-        return self.activateHyperlink(link['kind'], link['target'])
+    def clickHyperlink(self, event):
+        # One binding per editor. Deleting a Tk tag does not free tag_bind callbacks.
+        if self.hyperlink_tags and event.widget is self.text.widget:
+            tag = self.hyperlinkTagAt('current')
+            if tag is not None:
+                link = self.hyperlink_tags[tag]
+                return self.activateHyperlink(link['kind'], link['target'])
 
     def activateHyperlink(self, kind, target):
         if kind == 'node':
@@ -5226,11 +5183,12 @@ class RTFWindow:
         self.text.insert(f'{separator_line}.0', resized_separator)
         return None
 
-    def tableLineCellWidths(self, line_number):
+    def tableLineCellWidths(self, line_number, font_cache=None):
         line_start = f'{line_number}.0'
         line_end = f'{line_number}.end'
         widths = [0]
-        font_cache = {}
+        if font_cache is None:
+            font_cache = {}
         active_tags = list(self.text.tag_names(line_start))
 
         for token_type, token_value, _index in self.text.dump(
@@ -5257,10 +5215,7 @@ class RTFWindow:
             if any(self.isAlignmentPaddingTag(tag) for tag in active_tags):
                 continue
 
-            style = self.defaultTextStyle()
-            for tag in active_tags:
-                if tag in self.style_tags:
-                    style.update(self.style_tags[tag])
+            style = self.currentDumpStyle(active_tags)
             key = self._style_key(style)
             if key not in font_cache:
                 font_cache[key] = self.textStyleFont(style)
@@ -5275,8 +5230,9 @@ class RTFWindow:
 
     def tableTabStopsForLines(self, start_line, finish_line):
         column_widths = []
+        font_cache = {}
         for line_number in range(start_line, finish_line + 1):
-            cell_widths = self.tableLineCellWidths(line_number)
+            cell_widths = self.tableLineCellWidths(line_number, font_cache)
             for column_index, cell_width in enumerate(cell_widths):
                 if column_index == len(column_widths):
                     column_widths.append(0)
@@ -5299,11 +5255,12 @@ class RTFWindow:
         line_number = 1
         blocks_by_tab_stops = {}
         while line_number <= last_line:
-            if not self.lineHasTableCells(line_number):
-                line_number += 1
-                continue
-
-            block_start = line_number
+            # Let Tk skip entire stretches of prose between tables.
+            tab = self.text.widget.search('\t', f'{line_number}.0', stopindex='end')
+            if not tab:
+                break
+            block_start = int(tab.split('.')[0])
+            line_number = block_start + 1
             while line_number <= last_line and self.lineHasTableCells(line_number):
                 line_number += 1
             block_finish = line_number - 1
@@ -5350,51 +5307,8 @@ class RTFWindow:
         self.table_layout_after_id = None
         return self.refreshTableLayout()
         
-    def flattenRTFTokens(self, structure):
-        for token in structure:
-            if isinstance(token, list):
-                yield from self.flattenRTFTokens(token)
-            else:
-                yield token
-
-    def firstRTFCommand(self, structure):
-        for token in structure:
-            if isinstance(token, tuple) and token[0] == 'RTFCMD':
-                return token[1]
-        return None
-
-    def hasDirectRTFCommand(self, structure, command):
-        """Check a group itself, without matching commands in child groups."""
-        return any(
-            isinstance(token, tuple)
-            and token == ('RTFCMD', command)
-            for token in structure
-        )
-
-    def findRTFGroup(self, structure, command):
-        for token in structure:
-            if isinstance(token, list):
-                if self.firstRTFCommand(token) == command:
-                    return token
-                found = self.findRTFGroup(token, command)
-                if found is not None:
-                    return found
-        return None
-
-    def findRTFGroupWithDirectCommand(self, structure, command):
-        r"""Find a group even when ``\*`` precedes its destination command."""
-        for token in structure:
-            if not isinstance(token, list):
-                continue
-            if self.hasDirectRTFCommand(token, command):
-                return token
-            found = self.findRTFGroupWithDirectCommand(token, command)
-            if found is not None:
-                return found
-        return None
-
     def parseRTFFontTable(self, structure):
-        font_group = self.findRTFGroup(structure, 'fonttbl')
+        font_group = find_group(structure, 'fonttbl')
         if font_group is None:
             return {0: self.DEFAULT_FONT_FAMILY}
 
@@ -5402,9 +5316,9 @@ class RTFWindow:
         current_font_id = None
         font_name = ''
 
-        for token_type, token_value in self.flattenRTFTokens(font_group):
+        for token_type, token_value in flatten_tokens(font_group):
             if token_type == 'RTFCMD':
-                match = re.fullmatch(r'f(\d+)', token_value)
+                match = re.fullmatch(r'f0*([0-9]{1,9})', token_value)
                 if match:
                     current_font_id = int(match.group(1))
                     font_name = ''
@@ -5426,54 +5340,28 @@ class RTFWindow:
         return fonts
 
     def parseRTFColorTable(self, structure):
-        color_group = self.findRTFGroup(structure, 'colortbl')
+        color_group = find_group(structure, 'colortbl')
         if color_group is None:
             return {0: self.DEFAULT_TEXT_COLOR}
 
         entries = []
-        current_color: dict[str, int | None] = {
-            "red": None,
-            "green": None,
-            "blue": None,
-        }
-        saw_rgb = False
-
-        for token_type, token_value in self.flattenRTFTokens(color_group):
-            if token_type == 'RTFCMD':
-                match = re.fullmatch(r'(red|green|blue)(\d+)(;*)', token_value)
+        rgb = {}
+        for kind, value in flatten_tokens(color_group):
+            if kind == 'RTFCMD':
+                match = re.fullmatch(r'(red|green|blue)0*([0-9]{1,3});*', value)
                 if match:
-                    current_color[match.group(1)] = int(match.group(2))
-                    saw_rgb = True
-                    for _ in range(match.group(3).count(';')):
-                        red = current_color["red"] or 0
-                        green = current_color["green"] or 0
-                        blue = current_color["blue"] or 0
-                        entries.append(f"#{red:02x}{green:02x}{blue:02x}")
-                        current_color = {"red": None, "green": None, "blue": None}
-                        saw_rgb = False
-                continue
-
-            if token_type not in {'TEXT', 'CMDPARAM'}:
-                continue
-
-            for _ in range(token_value.count(';')):
-                if saw_rgb:
-                    red = current_color["red"] or 0
-                    green = current_color["green"] or 0
-                    blue = current_color["blue"] or 0
-                    entries.append(f"#{red:02x}{green:02x}{blue:02x}")
-                else:
-                    entries.append(self.DEFAULT_TEXT_COLOR)
-                current_color = {"red": None, "green": None, "blue": None}
-                saw_rgb = False
-
-        if not entries:
-            entries.append(self.DEFAULT_TEXT_COLOR)
-        return dict(enumerate(entries))
+                    rgb[match[1]] = min(255, int(match[2]))
+            # A terminating semicolon can be attached to a control or appear
+            # in text. Each empty entry denotes the default color.
+            for _ in range(value.count(';')):
+                entries.append('#' + ''.join(f'{rgb.get(c, 0):02x}' for c in ('red', 'green', 'blue'))
+                               if rgb else self.DEFAULT_TEXT_COLOR)
+                rgb.clear()
+        return dict(enumerate(entries)) or {0: self.DEFAULT_TEXT_COLOR}
 
     def extractRTFImageHex(self, structure):
         hex_chunks = []
-        for token_type, token_value in self.flattenRTFTokens(structure):
+        for token_type, token_value in flatten_tokens(structure):
             if token_type not in {'TEXT', 'CMDPARAM'}:
                 continue
 
@@ -5553,10 +5441,11 @@ class RTFWindow:
 
     def horizontalRulesInRange(self, start, finish):
         """Return registered horizontal-rule names and indices in a range."""
+        if not self.horizontal_rules:
+            return []
         return [
-            (token_value, self.text.index(token_index))
-            for token_type, token_value, token_index in self.text.dump(start, finish)
-            if token_type == 'window' and token_value in self.horizontal_rules
+            (name, index) for _, name, index in self.text.dump(start, finish, window=True)
+            if name in self.horizontal_rules
         ]
 
     def beforeDocumentTextDelete(self, editor, start, finish):
@@ -5596,12 +5485,7 @@ class RTFWindow:
         if document is not self.active_document or document.loading:
             return None
 
-        live_rule_names = {
-            token_value
-            for token_type, token_value, _token_index
-            in self.text.dump('1.0', 'end')
-            if token_type == 'window'
-        }
+        live_rule_names = set(self.text.widget.window_names())
         deleted_rule_indices = [
             rule_index
             for rule_name, rule_index in rules
@@ -5691,10 +5575,7 @@ class RTFWindow:
     def refreshHorizontalRuleLayout(self):
         """Resize every horizontal rule in the active document."""
         live_rules = set()
-        for token_type, token_value, token_index in self.text.dump('1.0', 'end'):
-            if token_type != 'window' or token_value not in self.horizontal_rules:
-                continue
-
+        for token_value, token_index in self.horizontalRulesInRange('1.0', 'end'):
             live_rules.add(token_value)
             rule_data = self.horizontal_rules[token_value]
             rule = rule_data['widget']
@@ -6271,14 +6152,14 @@ class RTFWindow:
             style["underline"] = underline_match.group(1) not in {"0", "none"}
             return style
 
-        color_match = re.fullmatch(r'(cf|highlight)(\d+)', command)
+        color_match = re.fullmatch(r'(cf|highlight)0*([0-9]{1,9})', command)
         if color_match:
             control_word, index = color_match.groups()
             property_name = 'color' if control_word == 'cf' else 'highlight'
             style[property_name] = self.color_table.get(int(index))
             return style
 
-        font_match = re.fullmatch(r'f(\d+)', command)
+        font_match = re.fullmatch(r'f0*([0-9]{1,9})', command)
         if font_match:
             style["font_family"] = self.font_table.get(
                 int(font_match.group(1)),
@@ -6286,7 +6167,8 @@ class RTFWindow:
             )
             return style
 
-        size_match = re.fullmatch(r'fs(\d+)', command)
+        # Ignore oversized numeric controls before converting to Tk font sizes.
+        size_match = re.fullmatch(r'fs0*([0-9]{1,4})', command)
         if size_match:
             style["font_size"] = max(1, round(int(size_match.group(1)) / 2))
             return style
@@ -6303,35 +6185,35 @@ class RTFWindow:
         )
 
     def _displayNestedRTFStructure(self, structure, style, insertion_index='end'):
-        first_command = self.firstRTFCommand(structure)
-        if first_command in {'fonttbl', 'colortbl'}:
+        destination = first_command(structure)
+        if destination in {'fonttbl', 'colortbl'}:
             return None
 
         # Field instructions are hidden metadata. Clipboard RTF generated by
         # SuperText includes a standard HYPERLINK field around the custom link
         # group so external editors recognize it; only the field result should
         # be displayed when that RTF is pasted back into SuperText.
-        if self.hasDirectRTFCommand(structure, 'fldinst'):
+        if ('RTFCMD', 'fldinst') in structure:
             return None
 
-        if first_command == 'pict':
+        if destination == 'pict':
             return self.displayRTFImageGroup(structure, insertion_index)
 
-        if self.hasDirectRTFCommand(structure, 'supertextlink'):
+        if ('RTFCMD', 'supertextlink') in structure:
             return self.displayRTFHyperlinkGroup(
                 structure,
                 style,
                 insertion_index,
             )
 
-        if self.hasDirectRTFCommand(structure, 'supertextfile'):
+        if ('RTFCMD', 'supertextfile') in structure:
             return self.displayRTFFileGroup(structure, insertion_index)
 
-        if self.hasDirectRTFCommand(structure, 'supertexthr'):
+        if ('RTFCMD', 'supertexthr') in structure:
             return self.createHorizontalRule(insertion_index)
 
-        if self.hasDirectRTFCommand(structure, 'supertextascii'):
-            return self.text.boxes.load(insertion_index, self.customRTFGroupValue(structure, 'supertextascii'))
+        if ('RTFCMD', 'supertextascii') in structure:
+            return self.text.boxes.load(insertion_index, group_value(structure, 'supertextascii'))
 
         current_style = style.copy()
         text_parts = []
@@ -6366,31 +6248,20 @@ class RTFWindow:
         flush_text()
         return None
 
-    def customRTFGroupValue(self, structure, command):
-        group = structure if self.hasDirectRTFCommand(structure, command) else self.findRTFGroup(structure, command)
-        if group is None:
-            group = self.findRTFGroupWithDirectCommand(structure, command)
-        if group is None:
-            return ''
-        return ''.join(
-            value for kind, value in self.flattenRTFTokens(group)
-            if kind in {'TEXT', 'CMDPARAM'} and value.strip()
-        )
-
     def validateRTFObjects(self, structure):
         """Reject damaged custom objects before replacing any current text."""
         try:
-            if self.hasDirectRTFCommand(structure, 'supertextascii'):
-                AsciiBoxes.decode(self.customRTFGroupValue(structure, 'supertextascii'))
+            if ('RTFCMD', 'supertextascii') in structure:
+                decode_ascii_box(group_value(structure, 'supertextascii'))
                 return
-            if self.hasDirectRTFCommand(structure, 'supertextfile'):
-                bytes.fromhex(self.customRTFGroupValue(structure, 'supertextfilename')).decode('utf-8')
-                reference = self.customRTFGroupValue(structure, 'supertextfileref')
+            if ('RTFCMD', 'supertextfile') in structure:
+                bytes.fromhex(group_value(structure, 'supertextfilename')).decode('utf-8')
+                reference = group_value(structure, 'supertextfileref')
                 if reference:
                     if not BLOB_NAME.fullmatch(reference):
                         raise ValueError('Invalid attachment reference')
                 else:
-                    encoded = self.customRTFGroupValue(structure, 'supertextdata')
+                    encoded = group_value(structure, 'supertextdata')
                     if len(encoded) % 2 or not re.fullmatch('[0-9a-fA-F]*', encoded):
                         raise ValueError('Invalid attachment data')
                 return
@@ -6402,9 +6273,9 @@ class RTFWindow:
 
     def displayRTFFileGroup(self, structure, insertion_index='end'):
         try:
-            filename = bytes.fromhex(self.customRTFGroupValue(structure, 'supertextfilename')).decode('utf-8')
-            reference = self.customRTFGroupValue(structure, 'supertextfileref')
-            data = Attachment(filename, hex_data=self.customRTFGroupValue(structure, 'supertextdata'),
+            filename = bytes.fromhex(group_value(structure, 'supertextfilename')).decode('utf-8')
+            reference = group_value(structure, 'supertextfileref')
+            data = Attachment(filename, hex_data=group_value(structure, 'supertextdata'),
                               reference=reference or None, owner=self.active_document)
             if reference:
                 data.blob_path()  # Validate references without opening the blob.
@@ -6413,7 +6284,7 @@ class RTFWindow:
         return self.createEmbeddedFile(insertion_index, filename, data)
 
     def displayRTFHyperlinkGroup(self, structure, style, insertion_index='end'):
-        display_group = self.findRTFGroup(structure, 'supertextdisplay')
+        display_group = find_group(structure, 'supertextdisplay')
         if display_group is None:
             return None
 
@@ -6435,11 +6306,11 @@ class RTFWindow:
             finish = self.text.index(insertion_index)
 
         try:
-            kind_hex = self.customRTFGroupValue(
+            kind_hex = group_value(
                 structure,
                 'supertextlinktype',
             )
-            target_hex = self.customRTFGroupValue(
+            target_hex = group_value(
                 structure,
                 'supertexttarget',
             )
@@ -6613,7 +6484,7 @@ class RTFWindow:
             for token in rt
             if isinstance(token, tuple)
         )
-        has_font_table = self.findRTFGroup(rt, 'fonttbl') is not None
+        has_font_table = find_group(rt, 'fonttbl') is not None
 
         return has_paragraph_defaults and has_font_table
 
@@ -6621,7 +6492,9 @@ class RTFWindow:
         txt = txt.replace('\\', '\\\\').replace('{', r'\{').replace('}', r'\}')
         txt = txt.replace('\t', r'{\tab }')
         txt = txt.replace('\n', r'{\par }')
-        return ''.join([fr"\u{ord(c)}?" if ord(c) > 0x7F else c for c in txt])
+        if txt.isascii():
+            return txt
+        return re.sub(r'[^\x00-\x7f]', lambda match: rf'\u{ord(match[0])}?', txt)
 
     def escapeRTFFontName(self, font_name):
         return self.escapeRTFText(font_name).replace(';', '').strip() or self.DEFAULT_FONT_FAMILY
@@ -6967,10 +6840,7 @@ class RTFWindow:
         else:
             data = self.RTF_HEADER + body
 
-        data = data.strip() # this is cleaner to remove extra whitespace
-        data += '}'
-        
-        return data
+        return data + '}'
     
     # save an RTF file that is open
     def writeCurrentDocument(self, show_confirmation=True):
@@ -7038,27 +6908,11 @@ class RTFWindow:
         ):
             return 'break'
 
-        try:
-            try:
-                with open(document.path, 'r', encoding='utf-8') as fi:
-                    data = fi.read()
-            except UnicodeDecodeError:
-                with open(document.path, 'r') as fi:
-                    data = fi.read()
-            rt = RTFParser(data).parseme()
-            self.validateRTFObjects(rt)
-        except (OSError, RTFParseError) as exc:
-            messagebox.showerror(
-                'Error Reloading Node',
-                f'Could not reload node file: {exc}',
-            )
+        data = self.readNoteFile(document.path)
+        if data is None:
             return 'break'
-
-        if not self.isSupportedRTF(rt):
-            messagebox.showerror(
-                'Error Reloading Node',
-                'Unsupported RTF header',
-            )
+        rt = self.parseNoteForOpening(data)
+        if rt is None:
             return 'break'
 
         content_hash = self.documentContentHash(data)
@@ -7518,6 +7372,28 @@ class RTFWindow:
         self.text.delete('sel.first', 'sel.last')
         self.text.mark_set('insert', paste_index)
 
+    def pasteFiles(self, paths):
+        # Replace the selection only once a file can actually be inserted.
+        inserted = False
+        for path in paths:
+            try:
+                with Image.open(path) as image:
+                    image.load()
+            except (OSError, ValueError, Image.DecompressionBombError):
+                try:
+                    data = Path(path).read_bytes()
+                except OSError as exc:
+                    messagebox.showerror('Could not paste attachment', str(exc))
+                    continue
+                if not inserted:
+                    self.replaceTextSelectionForPaste()
+                self.createEmbeddedFile('insert', os.path.basename(path), data)
+            else:
+                if not inserted:
+                    self.replaceTextSelectionForPaste()
+                self.createEmbeddedImage('insert', image)
+            inserted = True
+
     def pasteFromClipboard(self, event=None):
         self.clip.open_clipboard()
         try:
@@ -7527,42 +7403,16 @@ class RTFWindow:
         finally:
             self.clip.close_clipboard()
         
-        if clip_rtf_data == None: # fallback on grabbing very normal images from clipboard
-            if clipboard_files:
-                self.replaceTextSelectionForPaste()
-                for path in clipboard_files:
-                    try:
-                        with Image.open(path) as opened_image:
-                            self.createEmbeddedImage('insert', opened_image)
-                    except (OSError, ValueError):
-                        try:
-                            with open(path, 'rb') as source:
-                                self.createEmbeddedFile('insert', os.path.basename(path), source.read())
-                        except OSError as exc:
-                            messagebox.showerror('Could not paste attachment', str(exc))
-                return 'break'
-
-            clipimg = ImageGrab.grabclipboard()
-            #print(clipimg)
-            if clipimg == None: # if no image on clipboard, ignore
+        if clip_rtf_data is None:
+            contents = clipboard_files or ImageGrab.grabclipboard()
+            if contents is None:
                 return None
-            
-            if type(clipimg) == list:
+            if isinstance(contents, list):
+                self.pasteFiles(contents)
+            else:
                 self.replaceTextSelectionForPaste()
-                for path in clipimg:
-                    try:
-                        with Image.open(path) as opened_image:
-                            self.createEmbeddedImage('insert', opened_image)
-                    except (OSError, ValueError):
-                        with open(path, 'rb') as source:
-                            self.createEmbeddedFile('insert', os.path.basename(path), source.read())
-                
-                return 'break'
-            
-            self.replaceTextSelectionForPaste()
-            self.createEmbeddedImage('insert', clipimg)
-        else: # rtf data on the clipboard
-            # parse it and display it as normal, to facilitate being able to copy-paste within SuperText
+                self.createEmbeddedImage('insert', contents)
+        else:
             try:
                 parsed_clip = RTFParser(clip_rtf_data).parseme()
                 self.validateRTFObjects(parsed_clip)
@@ -7577,7 +7427,6 @@ class RTFWindow:
                 self.displayNestedRTFStructure(parsed_clip, paste_mark)
             finally:
                 self.text.mark_unset(paste_mark)
-            #print(parsed_clip)
         return 'break'
 
     def copyFromClipboard(self, event=None):

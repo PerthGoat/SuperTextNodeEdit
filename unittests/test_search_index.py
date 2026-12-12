@@ -1,11 +1,13 @@
+from contextlib import closing
 import os
+import random
 import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
-from src.search_index import NoteSearchIndex, rtf_to_plain_text
+from src.search_index import NoteSearchIndex, _query_grams, rtf_to_plain_text
 
 
 RTF_HEADER = r"{\rtf1\ansi\pard {\fonttbl\f0\fswiss Consolas;}\f0 "
@@ -110,6 +112,42 @@ class TestNoteSearchIndex(unittest.TestCase):
 
         self.assertEqual(["alpha"], [result.path for result in results])
         self.assertEqual(1, read_mock.call_count)
+
+    def test_limit_applies_to_verified_matches_after_false_positives(self):
+        # Populate the cache directly to avoid creating 1,001 files.
+        paths = [f'{i:04d}.rtf' for i in range(1001)]
+        grams = _query_grams('abcd')
+        with closing(self.index._connect()) as db, db:
+            db.executemany('INSERT INTO files VALUES (?, 0, 0)', ((p,) for p in paths))
+            db.executemany('INSERT INTO grams VALUES (?, ?)', ((p, g) for p in paths for g in grams))
+
+        def read(path):
+            return '{abcd}' if path.endswith(paths[-1]) else '{bcd abc}'
+
+        with mock.patch.object(self.index, '_read_rtf', side_effect=read):
+            self.assertEqual(['1000'], [r.path for r in self.index.search('abcd', limit=1)])
+
+    def test_snippet_accounts_for_case_expansion_and_skips_field_instructions(self):
+        self.write_note('fold.rtf', 'ß' * 200 + 'Needle' + 'x' * 200)
+        self.write_note('field.rtf', r'{\field{\*\fldinst HYPERLINK "needle"}{\fldrslt Label}}')
+        _, results = self.index.refresh_and_search('needle')
+        self.assertEqual(['fold'], [r.path for r in results])
+        self.assertEqual('…' + 'ß' * 18 + 'Needle' + 'x' * 70 + '…', results[0].snippet)
+
+    def test_seeded_index_search_matches_brute_force(self):
+        rng = random.Random(3303)
+        notes = {f'n{i:02d}': ''.join(rng.choices('xyXYßσς😀 z', k=90)) for i in range(20)}
+        for name, text in notes.items():
+            self.write_note(name + '.rtf', text)
+        self.index.refresh()
+        for case in range(80):
+            text = rng.choice(list(notes.values()))
+            start = rng.randrange(len(text))
+            query = text[start:start + rng.randrange(1, 9)].upper()
+            limit = rng.randrange(1, len(notes))
+            expected = [name for name, body in notes.items() if query.casefold() in body.casefold()]
+            with self.subTest(case=case, query=query):
+                self.assertEqual(expected[:limit], [r.path for r in self.index.search(query, limit)])
 
 
 if __name__ == "__main__":

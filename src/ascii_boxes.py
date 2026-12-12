@@ -3,6 +3,8 @@ import json
 import tkinter as tk
 from tkinter import font
 
+from src.RTFParser import decode_ascii_box
+
 
 class AsciiBoxes:
     def __init__(self, text, changed):
@@ -60,19 +62,8 @@ class AsciiBoxes:
                                height=box['height'], side=box['side']),
                           ensure_ascii=True, separators=(',', ':')).encode('utf-8').hex()
 
-    @staticmethod
-    def decode(encoded):
-        value = json.loads(bytes.fromhex(encoded).decode('utf-8'))
-        if not isinstance(value, dict) or not isinstance(value.get('text'), str):
-            raise ValueError('Invalid ASCII box text')
-        int(value['width'])
-        int(value['height'])
-        if value['side'] not in ('left', 'right'):
-            raise ValueError('Invalid ASCII box position')
-        return value
-
     def load(self, index, encoded):
-        value = self.decode(encoded)
+        value = decode_ascii_box(encoded)
         return self.create(index, value['text'], value['width'], value['height'], value['side'])
 
     def schedule(self, event=None):

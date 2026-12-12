@@ -1,10 +1,13 @@
 """Regression coverage for storage, editor features, and resource lifetimes."""
+import gc
 import json
 from pathlib import Path
+import random
 from types import SimpleNamespace
 import unittest
 from typing import Any
 from unittest import mock
+import weakref
 
 import unittests.test_app_functionality as fixtures
 from src.attachments import LARGE_ATTACHMENT
@@ -218,6 +221,82 @@ class EditorAuditTests(unittest.TestCase):
         self.window.window.update_idletasks()
         self.assertEqual([], self.window.text.widget.winfo_children())
         self.assertFalse(any(tag.startswith('ascii_box_') for tag in self.window.text.tag_names()))
+
+    def test_closed_tabs_release_column_editor_callbacks(self):
+        self.open_note()
+        app = self.window
+        refs = []
+        for _ in range(5):
+            tab = app.createDocumentTab()
+            refs.append(weakref.ref(tab.text.columns))
+            app.closeDocument(tab.tab_id, force=True)
+            del tab
+        app.window.update()
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in refs))
+
+    def test_replacing_links_does_not_accumulate_tcl_commands(self):
+        self.open_note()
+        app = self.window
+        app.window.update()
+        before = set(app.window.tk.call('info', 'commands'))
+        for i in range(20):
+            app.applyHyperlinkToRange('1.0', '1.5', 'node', f'target{i}')
+        app.removeHyperlinksFromRange('1.0', '1.5')
+        self.assertFalse(set(app.window.tk.call('info', 'commands')) - before)
+
+    def test_sparse_layout_skips_unformatted_lines(self):
+        self.open_note(body=r'{\qc Heading}')
+        app = self.window
+        app.text.insert('end-1c', '\n' + 'ordinary prose\n' * 500 + 'one\ttwo\n\nthree\tfour', ())
+        app.window.update()
+        with mock.patch.object(app, 'getTextStyleAt', wraps=app.getTextStyleAt) as style, \
+                mock.patch.object(app, 'lineHasTableCells', wraps=app.lineHasTableCells) as table:
+            app.refreshCenteredTextLayout()
+            app.refreshTableLayout()
+        self.assertLess(style.call_count, 10)
+        self.assertLess(table.call_count, 10)
+        self.assertEqual({1}, app.centeredLines())
+        for line in (502, 504):
+            self.assertTrue(any(app.isTableTag(tag) for tag in app.text.tag_names(f'{line}.0')))
+
+    def test_seeded_editor_round_trips_preserve_whitespace_and_unicode(self):
+        self.open_note(body='')
+        app = self.window
+        rng = random.Random(3304)
+        for case in range(100):
+            expected = ''.join(rng.choices('ab Z{}\\\n\té☃😀', k=rng.randrange(70))) + ' ' * (case % 4)
+            app.text.delete('1.0', 'end')
+            app.text.insert('1.0', expected)
+            with self.subTest(case=case):
+                self.assertEqual(expected, rtf_to_plain_text(app.convertToRTF('1.0', 'end')))
+        expected = app.text.get('1.0', 'end-1c')
+        self.assertTrue(expected.endswith('   '))
+        self.assertTrue(app.writeCurrentDocument(False))
+        app.reloadCurrentDocument()
+        self.assertEqual(expected, app.text.get('1.0', 'end-1c'))
+
+    def test_failed_file_paste_keeps_selection_for_both_clipboard_sources(self):
+        self.open_note()
+        app = self.window
+        missing = [str(self.node_dir / 'missing.bin')]
+        app.text.tag_add('sel', '1.0', '1.5')
+        for paths in (missing, []):
+            with mock.patch.object(app.clip, 'get_file_paths', return_value=paths), \
+                    mock.patch.object(fixtures.app.ImageGrab, 'grabclipboard', return_value=missing), \
+                    mock.patch.object(fixtures.app.messagebox, 'showerror') as error:
+                self.assertEqual('break', app.pasteFromClipboard())
+                error.assert_called_once()
+            self.assertEqual('Hello', app.text.get('sel.first', 'sel.last'))
+            self.assertFalse(app.text.edit_modified())
+
+    def test_oversized_format_controls_do_not_break_note_open(self):
+        digits = '9' * 5000
+        body = r'{\colortbl ;\red255\blue0;;}' + ''.join(
+            '\\' + prefix + digits + ' ' for prefix in ('f', 'fs', 'cf', 'highlight'))
+        self.open_note(body=body + 'readable')
+        self.assertEqual('readable', self.window.text.get('1.0', 'end-1c'))
+        self.assertEqual({0: None, 1: '#ff0000', 2: None}, self.window.color_table)
 
     def test_invalid_embedded_object_does_not_replace_current_document(self):
         document = self.open_note()

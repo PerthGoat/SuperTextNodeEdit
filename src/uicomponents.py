@@ -4,7 +4,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
 if TYPE_CHECKING:
     from src.ascii_boxes import AsciiBoxes
@@ -96,10 +96,49 @@ class FormattingRibbon(ttk.Frame):
             self.toggles[key][1].set(value)
 
 
-# This class exists to create a scrollable text object
-# which is just a multi-line text box with a scrollbar taped to it
+_Widget = TypeVar('_Widget', tk.Text, ttk.Treeview)
 
-class ScrollableText(tk.Frame):
+
+class _ScrollableFrame(tk.Frame, Generic[_Widget]):
+    """Forward configuration and event bindings to the scrollable child."""
+    widget: _Widget
+
+    def configure(self, cnf=None, **kwargs) -> Any:
+        """Forward configuration to the inner widget."""
+        return self.widget.configure(cnf, **kwargs)
+
+    config = configure
+
+    @overload
+    def bind(
+        self,
+        sequence: str | None = None,
+        func: Callable[[tk.Event[tk.Misc]], object] | None = None,
+        add: Literal["", "+"] | bool | None = None,
+    ) -> str: ...
+
+    @overload
+    def bind(
+        self,
+        sequence: str | None,
+        func: str,
+        add: Literal["", "+"] | bool | None = None,
+    ) -> None: ...
+
+    @overload
+    def bind(
+        self,
+        *,
+        func: str,
+        add: Literal["", "+"] | bool | None = None,
+    ) -> None: ...
+
+    def bind(self, sequence=None, func=None, add=None) -> Any:
+        """Bind events on the inner widget."""
+        return self.widget.bind(sequence, func, add)
+
+
+class ScrollableText(_ScrollableFrame[tk.Text]):
     boxes: AsciiBoxes
     columns: ColumnEditor
 
@@ -166,7 +205,6 @@ class ScrollableText(tk.Frame):
         self.mark_set = text.mark_set
         self.mark_unset = text.mark_unset
         self.tag_add = text.tag_add
-        self.tag_bind = text.tag_bind
         self.tag_cget = text.tag_cget
         self.tag_configure = text.tag_configure
         self.tag_delete = text.tag_delete
@@ -195,42 +233,8 @@ class ScrollableText(tk.Frame):
         else:
             self.scrollx.grid(row=1, column=0, sticky='ew')
 
-    def configure(self, cnf=None, **kwargs) -> Any:
-        """Forward configuration to the inner text widget."""
-        return self.widget.configure(cnf, **kwargs)
-
-    config = configure
-
-    @overload
-    def bind(
-        self,
-        sequence: str | None = None,
-        func: Callable[[tk.Event[tk.Misc]], object] | None = None,
-        add: Literal["", "+"] | bool | None = None,
-    ) -> str: ...
-
-    @overload
-    def bind(
-        self,
-        sequence: str | None,
-        func: str,
-        add: Literal["", "+"] | bool | None = None,
-    ) -> None: ...
-
-    @overload
-    def bind(
-        self,
-        *,
-        func: str,
-        add: Literal["", "+"] | bool | None = None,
-    ) -> None: ...
-
-    def bind(self, sequence=None, func=None, add=None) -> Any:
-        """Bind document events on the inner text widget."""
-        return self.widget.bind(sequence, func, add)
-
 # Scrollable treeview, to add horizontal and vertical scrolling to the tree view
-class ScrollableTreeView(tk.Frame):
+class ScrollableTreeView(_ScrollableFrame[ttk.Treeview]):
     def __init__(self, parent, width, **kwargs):
         # initalize this object to have the same properties as an
         # initalized tk.Frame
@@ -275,37 +279,3 @@ class ScrollableTreeView(tk.Frame):
         self.move = tree.move
         self.focus = tree.focus
         self.see = tree.see
-
-    def configure(self, cnf=None, **kwargs) -> Any:
-        """Forward configuration to the inner tree widget."""
-        return self.widget.configure(cnf, **kwargs)
-
-    config = configure
-
-    @overload
-    def bind(
-        self,
-        sequence: str | None = None,
-        func: Callable[[tk.Event[tk.Misc]], object] | None = None,
-        add: Literal["", "+"] | bool | None = None,
-    ) -> str: ...
-
-    @overload
-    def bind(
-        self,
-        sequence: str | None,
-        func: str,
-        add: Literal["", "+"] | bool | None = None,
-    ) -> None: ...
-
-    @overload
-    def bind(
-        self,
-        *,
-        func: str,
-        add: Literal["", "+"] | bool | None = None,
-    ) -> None: ...
-
-    def bind(self, sequence=None, func=None, add=None) -> Any:
-        """Bind tree events on the inner tree widget."""
-        return self.widget.bind(sequence, func, add)

@@ -11,7 +11,7 @@ import tempfile
 import uuid
 import zipfile
 
-from src.search_index import rtf_to_plain_text
+from src.search_index import matching_snippet, rtf_to_plain_text
 
 
 class ArchiveError(Exception):
@@ -223,18 +223,6 @@ class NoteArchiveStore:
         except UnicodeDecodeError:
             return data.decode(errors="replace")
 
-    @staticmethod
-    def _snippet(text, match_start, query_length):
-        radius = 70
-        start = max(0, match_start - radius)
-        finish = min(len(text), match_start + query_length + radius)
-        snippet = " ".join(text[start:finish].split())
-        if start:
-            snippet = "\u2026" + snippet
-        if finish < len(text):
-            snippet += "\u2026"
-        return snippet
-
     def search(self, query, limit=200):
         """Search note names and visible text inside compressed archives."""
         if limit <= 0:
@@ -255,22 +243,16 @@ class NoteArchiveStore:
                         except (KeyError, OSError, ValueError):
                             continue
 
-                        match_start = text.casefold().find(normalized_query)
-                        name_matches = normalized_query in note_path.casefold()
-                        if normalized_query and match_start < 0 and not name_matches:
+                        snippet = matching_snippet(text, normalized_query) if normalized_query else ""
+                        if snippet is None and normalized_query not in note_path.casefold():
                             continue
-                        snippet = (
-                            self._snippet(text, match_start, len(query))
-                            if match_start >= 0 and normalized_query
-                            else ""
-                        )
                         results.append(
                             ArchiveSearchResult(
                                 archive_id=record.archive_id,
                                 archived_path=record.original_path,
                                 note_path=os.path.normpath(note_path),
                                 archived_at=record.archived_at,
-                                snippet=snippet,
+                                snippet=snippet or "",
                             )
                         )
                         if len(results) >= limit:

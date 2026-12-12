@@ -250,6 +250,18 @@ python3 -m unittest discover -s unittests -p "test*.py"
 
 The suite covers parser behavior, helper functions, core node/file workflows, RTF text conversion, Tk layout checks, and a visual screenshot smoke test. The screenshot test saves artifacts under `unittests/artifacts/visual/` when the active desktop allows screen capture; it skips cleanly in headless or restricted environments.
 
+The suite includes seeded fuzz tests for RTF parsing, Unicode escapes, embedded
+boxes, editor round trips, and indexed search. Run the focused checks with
+
+```shell
+python3 -m unittest unittests.test_rtf_fuzz unittests.test_audit_features unittests.test_search_index
+```
+
+For static checks, activate a Python environment with Pillow and Pyright,
+then run `python -m pyright` from the project directory. If Pyright detects a
+different interpreter, pass `--pythonpath` followed by the path to the
+environment's Python executable. Select that interpreter in VS Code for Pylance.
+
 ## Limitations?
 Currently, this program can only handle a limited subset of RTF. This may never change. This means that if someone modified one of your docs and sent it back to you, there's
 no guarantee it would work in this program.

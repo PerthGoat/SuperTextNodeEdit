@@ -5,12 +5,10 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
-import json
 import os
 import sqlite3
-from typing import Iterable
 
-from src.RTFParser import RTFParser
+from src.RTFParser import RTFParser, decode_ascii_box, find_group, first_command, group_value
 
 
 @dataclass(frozen=True)
@@ -19,46 +17,26 @@ class SearchResult:
     snippet: str
 
 
-def _first_command(group):
-    for token in group:
-        if isinstance(token, tuple) and token[0] == "RTFCMD":
-            return token[1]
-    return None
-
-
-def _has_direct_command(group, command):
-    return any(
-        isinstance(token, tuple) and token == ("RTFCMD", command)
-        for token in group
-    )
-
-
 def rtf_to_plain_text(rtf_data: str) -> str:
     """Return visible note text while ignoring RTF metadata and embedded data."""
     parsed = RTFParser(rtf_data).parseme()
     output = []
 
     def visit(group):
-        first_command = _first_command(group)
-        if first_command in {"fonttbl", "colortbl", "pict"}:
+        if first_command(group) in {"fonttbl", "colortbl", "pict"}:
             return
-        if _has_direct_command(group, "supertextfile"):
+        if ("RTFCMD", "supertextfile") in group or ("RTFCMD", "fldinst") in group:
             return
-        if _has_direct_command(group, 'supertextascii'):
+        if ('RTFCMD', 'supertextascii') in group:
             try:
-                encoded = ''.join(value for kind, value in group if kind in {'TEXT', 'CMDPARAM'})
-                output.append(json.loads(bytes.fromhex(encoded).decode('utf-8'))['text'])
-            except (ValueError, KeyError, TypeError):
+                output.append(decode_ascii_box(group_value(group, 'supertextascii'))['text'])
+            except ValueError:
                 pass
             return
-        if _has_direct_command(group, "supertextlink"):
-            for child in group:
-                if (
-                    isinstance(child, list)
-                    and _has_direct_command(child, "supertextdisplay")
-                ):
-                    visit(child)
-                    break
+        if ("RTFCMD", "supertextlink") in group:
+            display = find_group(group, "supertextdisplay", direct=True)
+            if display:
+                visit(display)
             return
 
         for token in group:
@@ -79,6 +57,32 @@ def rtf_to_plain_text(rtf_data: str) -> str:
     return "".join(output)
 
 
+def matching_snippet(text: str, folded_query: str) -> str | None:
+    """Verify a case-insensitive match and return context in the original spelling."""
+    folded = text.casefold()
+    start = folded.find(folded_query)
+    if start < 0:
+        return None
+    finish = start + len(folded_query)
+    if len(folded) != len(text):
+        # Characters such as ß expand when folded. Map both ends back only
+        # for these notes, without building a per-character offset table.
+        folded_start = start
+        offset = 0
+        for index, char in enumerate(text):
+            next_offset = offset + len(char.casefold())
+            if offset <= folded_start < next_offset:
+                start = index
+            if next_offset >= finish:
+                finish = index + 1
+                break
+            offset = next_offset
+    # Keep the match near the left edge of the narrow results column.
+    left, right = max(0, start - 18), finish + 70
+    snippet = " ".join(text[left:right].split())
+    return ("…" if left else "") + snippet + ("…" if right < len(text) else "")
+
+
 def _gram_hash(gram: str) -> bytes:
     # Storing hashes avoids keeping a second plaintext copy (or recognizable
     # fragments) of every note inside the cache.
@@ -96,12 +100,10 @@ def _ngrams(text: str, width: int) -> set[bytes]:
 
 def _index_grams(text: str) -> set[bytes]:
     normalized = text.casefold()
-    return set().union(
-        *(
-            _ngrams(normalized, width)
-            for width in range(1, min(3, len(normalized)) + 1)
-        )
-    )
+    grams = set()
+    for width in range(1, min(3, len(normalized)) + 1):
+        grams.update(_ngrams(normalized, width))
+    return grams
 
 
 def _query_grams(query: str) -> set[bytes]:
@@ -251,42 +253,22 @@ class NoteSearchIndex:
                 self._replace_file(connection, relative_path, full_path, stat)
         return True
 
-    def _candidate_paths(self, connection, query: str, limit: int):
+    def _candidate_paths(self, connection, query: str):
         grams = sorted(_query_grams(query))
-        if not grams:
-            return [
-                row[0]
-                for row in connection.execute(
-                    "SELECT path FROM files ORDER BY path"
-                )
-            ]
-
         grams = _sample_evenly(grams, self.MAX_QUERY_GRAMS)
         placeholders = ",".join("?" for _ in grams)
-        candidate_limit = max(limit * 20, 1000)
+        # (path, gram) is unique. Only limit exact matches, since the grams
+        # can occur out of order in arbitrarily many earlier files.
         sql = f"""
             SELECT path
             FROM grams
             WHERE gram IN ({placeholders})
             GROUP BY path
-            HAVING COUNT(DISTINCT gram) = ?
+            HAVING COUNT(*) = ?
             ORDER BY path
-            LIMIT ?
         """
-        parameters: list[object] = [*grams, len(grams), candidate_limit]
-        return [row[0] for row in connection.execute(sql, parameters)]
-
-    @staticmethod
-    def _snippet(text: str, match_start: int, query_length: int):
-        radius = 70
-        start = max(0, match_start - radius)
-        finish = min(len(text), match_start + query_length + radius)
-        snippet = " ".join(text[start:finish].split())
-        if start:
-            snippet = "\u2026" + snippet
-        if finish < len(text):
-            snippet += "\u2026"
-        return snippet
+        for path, in connection.execute(sql, (*grams, len(grams))):
+            yield path
 
     def search(self, query: str, limit=200) -> list[SearchResult]:
         """Find case-insensitive substring matches, exactly verified from RTF."""
@@ -294,27 +276,19 @@ class NoteSearchIndex:
             return []
 
         normalized_query = query.casefold()
-        with closing(self._connect()) as connection:
-            candidates = self._candidate_paths(connection, query, limit)
-
         results = []
-        for relative_path in candidates:
-            full_path = os.path.join(self.node_root, relative_path)
-            try:
-                text = rtf_to_plain_text(self._read_rtf(full_path))
-            except (OSError, ValueError):
-                continue
-            match_start = text.casefold().find(normalized_query)
-            if match_start < 0:
-                continue
-            results.append(
-                SearchResult(
-                    path=os.path.splitext(relative_path)[0],
-                    snippet=self._snippet(text, match_start, len(query)),
-                )
-            )
-            if len(results) >= limit:
-                break
+        with closing(self._connect()) as connection:
+            for relative_path in self._candidate_paths(connection, query):
+                full_path = os.path.join(self.node_root, relative_path)
+                try:
+                    text = rtf_to_plain_text(self._read_rtf(full_path))
+                except (OSError, ValueError):
+                    continue
+                snippet = matching_snippet(text, normalized_query)
+                if snippet is not None:
+                    results.append(SearchResult(os.path.splitext(relative_path)[0], snippet))
+                    if len(results) >= limit:
+                        break
         return results
 
     def refresh_and_search(self, query: str, limit=200):

@@ -1,3 +1,4 @@
+import json
 import re
 
 
@@ -5,9 +6,59 @@ class RTFParseError(ValueError):
     pass
 
 
+def first_command(group):
+    return next((t[1] for t in group if isinstance(t, tuple) and t[0] == 'RTFCMD'), None)
+
+
+def flatten_tokens(group):
+    for token in group:
+        if isinstance(token, list):
+            yield from flatten_tokens(token)
+        else:
+            yield token
+
+
+def find_group(group, command, *, direct=False):
+    """Find a descendant by destination, optionally allowing preceding controls."""
+    for child in group:
+        if not isinstance(child, list):
+            continue
+        matches = ('RTFCMD', command) in child if direct else first_command(child) == command
+        if matches:
+            return child
+        found = find_group(child, command, direct=direct)
+        if found is not None:
+            return found
+    return None
+
+
+def group_value(group, command):
+    if ('RTFCMD', command) not in group:
+        group = find_group(group, command) or find_group(group, command, direct=True)
+    return ''.join(value for kind, value in flatten_tokens(group or ())
+                   if kind in {'TEXT', 'CMDPARAM'} and value.strip())
+
+
+def decode_ascii_box(encoded):
+    """Validate box metadata before passing its text to Tk or the search index."""
+    try:
+        value = json.loads(bytes.fromhex(encoded).decode('utf-8'))
+        if not isinstance(value, dict) or not isinstance(value.get('text'), str):
+            raise ValueError('Invalid ASCII box text')
+        value['text'].encode('utf-8')
+        int(value['width'])
+        int(value['height'])
+        if value['side'] not in ('left', 'right'):
+            raise ValueError('Invalid ASCII box position')
+        return value
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
+        raise RTFParseError('Invalid ASCII box') from exc
+
+
 class RTFParser:
     WHITESPACE = " \t\f\r\n\x00"
     TEXT_SPAN = re.compile(r'[^{}\\ \t\f\r\n\x00]+')
+    UNICODE = re.compile(r'\\u(-?[0-9]+)\?')
 
     def __init__(self, rtfdata):
         self.rtf_text = rtfdata
@@ -67,68 +118,41 @@ class RTFParser:
 
         # Unicode escapes are the only command-like form this parser evaluates.
         # Everything else remains an RTFCMD token for the UI layer to interpret.
-        unicode_token = self._parse_unicode_escape(pos, level)
-        if unicode_token is not None:
-            return unicode_token
+        if escaped == 'u' and (match := self.UNICODE.match(self.rtf_text, pos)):
+            codepoint = self._unicode_value(match)
+            end = match.end()
+            # Accept signed UTF-16 pairs from other writers as well as the
+            # editor's older full-codepoint escapes. Tk cannot use lone halves.
+            if 0xD800 <= codepoint <= 0xDBFF:
+                low = self.UNICODE.match(self.rtf_text, end)
+                if low and 0xDC00 <= (unit := self._unicode_value(low)) <= 0xDFFF:
+                    codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (unit - 0xDC00)
+                    end = low.end()
+            if 0xD800 <= codepoint <= 0xDFFF:
+                codepoint = 0xFFFD
+            return self._text_token(chr(codepoint), level), end
 
         return self._parse_command(pos)
 
-    def _parse_unicode_escape(self, pos, level):
-        value_start = pos + 2
-        if self.rtf_text[pos + 1] != "u" or value_start >= len(self.rtf_text):
-            return None
-
-        value_end = value_start
-        if self.rtf_text[value_end] == "-":
-            value_end += 1
-
-        digit_start = value_end
-        while value_end < len(self.rtf_text) and '0' <= self.rtf_text[value_end] <= '9':
-            value_end += 1
-
-        if value_end == digit_start:
-            return None
-        if value_end >= len(self.rtf_text) or self.rtf_text[value_end] != "?":
-            return None
-
+    def _unicode_value(self, match):
         try:
-            codepoint = int(self.rtf_text[value_start:value_end])
+            value = int(match[1])
         except ValueError:
-            raise self._error(pos, 'invalid unicode escape') from None
-        if codepoint < 0:
-            # RTF stores signed 16-bit Unicode values in some producers.
-            codepoint += 0x10000
-
-        try:
-            char = chr(codepoint)
-        except ValueError:
-            raise self._error(pos, f"invalid unicode escape {codepoint}") from None
-
-        return self._text_token(char, level), value_end + 1
+            raise self._error(match.start(), 'invalid unicode escape') from None
+        if not -0x8000 <= value <= 0x10FFFF:
+            raise self._error(match.start(), 'invalid unicode escape')
+        return value + 0x10000 if value < 0 else value
 
     def _parse_command(self, pos):
-        command_start = pos + 1
-        command_end = command_start
-
-        # Commands run until a delimiter. One following whitespace delimiter is
-        # consumed, matching the old Lark grammar and existing app behavior.
-        while command_end < len(self.rtf_text):
-            char = self.rtf_text[command_end]
-            if char in "{}\\" or char in self.WHITESPACE:
-                break
-            command_end += 1
-
-        if command_end == command_start:
+        match = self.TEXT_SPAN.match(self.rtf_text, pos + 1)
+        if not match:
             raise self._error(pos, "expected command after escape")
 
-        if (
-            command_end < len(self.rtf_text)
-            and self.rtf_text[command_end] in self.WHITESPACE
-        ):
-            command_end += 1
-
-        command = self.rtf_text[command_start:command_end].rstrip(self.WHITESPACE)
-        return ("RTFCMD", command), command_end
+        # Consume exactly one whitespace delimiter.
+        end = match.end()
+        if end < len(self.rtf_text) and self.rtf_text[end] in self.WHITESPACE:
+            end += 1
+        return ("RTFCMD", match[0]), end
 
     def _parse_text(self, pos, level):
         if self.rtf_text[pos] in self.WHITESPACE:
