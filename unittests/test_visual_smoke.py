@@ -104,7 +104,7 @@ class TestVisualSmoke(unittest.TestCase):
                 self.assertGreaterEqual(window.window.winfo_width(), min(1200, window.window.winfo_screenwidth() - 40))
                 self.assertGreaterEqual(window.window.winfo_height(), min(650, window.window.winfo_screenheight() - 140))
                 self.assertEqual(window.tree.column("#0")["anchor"], "w")
-                self.assertEqual(window.tree.heading("#0")["text"], "Nodes")
+                self.assertEqual(window.tree.header.cget("text"), "Nodes")
                 tree_style = ttk.Style(window.window)
                 self.assertGreaterEqual(
                     int(tree_style.lookup("Treeview", "rowheight")),

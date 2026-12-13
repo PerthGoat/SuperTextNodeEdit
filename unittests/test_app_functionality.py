@@ -156,6 +156,43 @@ class TestRTFWindowFunctionality(unittest.TestCase):
         child = self.window.tree.get_children(root_items[0])[0]
         self.assertEqual("alpha" + os.sep + "beta", self.window.get_node_path(child))
 
+    def test_nodes_header_stays_fixed_during_expansion_and_horizontal_scroll(self):
+        self.write_node("parent", "Parent note")
+        self.write_node(Path("parent") / ("Long child name " * 5 + "end"), "Child note")
+        app_window = self.window
+        app_window.populateNodeTree()
+        app_window.window.deiconify()
+        app_window.window.update()
+
+        tree = app_window.tree
+        header = tree.header
+        parent = tree.get_children()[0]
+
+        def header_bounds():
+            return header.winfo_rootx(), header.winfo_rooty(), header.winfo_width(), header.winfo_height()
+
+        bounds = header_bounds()
+        self.assertEqual(tree.widget.winfo_width(), header.winfo_width())
+        collapsed_width = tree.column("#0", "width")
+        tree.focus(parent)
+        tree.widget.event_generate("<<TreeviewOpen>>")
+        app_window.window.update_idletasks()
+        self.assertTrue(tree.item(parent, "open"))
+        self.assertGreater(tree.column("#0", "width"), collapsed_width)
+        self.assertEqual(bounds, header_bounds())
+
+        tree.widget.xview_moveto(1)
+        app_window.window.update_idletasks()
+        self.assertGreater(tree.widget.xview()[0], 0)
+        self.assertEqual(bounds, header_bounds())
+
+        tree.item(parent, open=False)
+        tree.widget.event_generate("<<TreeviewClose>>")
+        app_window.window.update_idletasks()
+        self.assertEqual(collapsed_width, tree.column("#0", "width"))
+        self.assertEqual((0.0, 1.0), tree.widget.xview())
+        self.assertEqual(bounds, header_bounds())
+
     def test_move_note_down_persists_manual_root_order_in_ini(self):
         self.write_node("alpha", "Alpha text")
         self.write_node("beta", "Beta text")

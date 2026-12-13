@@ -235,7 +235,7 @@ class ScrollableText(_ScrollableFrame[tk.Text]):
 
 # Scrollable treeview, to add horizontal and vertical scrolling to the tree view
 class ScrollableTreeView(_ScrollableFrame[ttk.Treeview]):
-    def __init__(self, parent, width, **kwargs):
+    def __init__(self, parent, width, *, title, **kwargs):
         # initalize this object to have the same properties as an
         # initalized tk.Frame
         # and initialize the frame with respect to the parent tkinter object
@@ -246,24 +246,27 @@ class ScrollableTreeView(_ScrollableFrame[ttk.Treeview]):
         self.grid_propagate(False)
         
         # needed for proper reactive UI resizing
-        self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(1, weight=1)
         
-        tree = ttk.Treeview(self, **kwargs)
-        tree.grid(row=0, column=1, sticky='nsew')
+        # The caption spans the viewport while the tree column can scroll.
+        self.header = ttk.Label(self, text=title, style='Treeview.Heading',
+                                anchor='w', padding=(4, 3))
+        self.header.grid(row=0, column=1, sticky='ew')
+        tree = ttk.Treeview(self, show='tree', **kwargs)
+        tree.grid(row=1, column=1, sticky='nsew')
         self.widget = tree
         
         # set up vertical scrollbar to scroll the treeview
         scrolly = tk.Scrollbar(self, command=tree.yview)
-        scrolly.grid(row=0, column=0, sticky='nsw') # won't auto-expand because column isn't configured with a weight
+        scrolly.grid(row=1, column=0, sticky='nsw') # won't auto-expand because column isn't configured with a weight
         tree.config(yscrollcommand=scrolly.set) # sets the scrollbar to match where the text is scrolled to
         
         # set up horizontal scrollbar to scroll the treeview
         scrollx = tk.Scrollbar(self, command=tree.xview, orient='horizontal')
-        scrollx.grid(row=1, column=1, sticky='sew') # won't auto-expand because column isn't configured with a weight
+        scrollx.grid(row=2, column=1, sticky='sew') # won't auto-expand because column isn't configured with a weight
         tree.config(xscrollcommand=scrollx.set) # sets the scrollbar to match where the text is scrolled to
         
-        self.heading = tree.heading
         self.column = tree.column
         self.bbox = tree.bbox
         self.delete = tree.delete

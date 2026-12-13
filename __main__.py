@@ -439,9 +439,8 @@ class RTFWindow:
         pane = ttk.PanedWindow(self.tree_tabs, orient='horizontal')
         tree_frame = tk.Frame(pane)
         pane.add(tree_frame)
-        tree = ScrollableTreeView(tree_frame, width=230, selectmode='browse')
+        tree = ScrollableTreeView(tree_frame, width=230, title='Nodes', selectmode='browse')
         tree.pack(fill='both', expand=True)
-        tree.heading('#0', text='Nodes', anchor='w')
         tree.column('#0', anchor='w')
 
         self.bindContextMenu(tree, self.showNodeContextMenu)
@@ -2856,6 +2855,9 @@ class RTFWindow:
         node = self.tree.focus()
         if node:
             self.populateNodeTree(self.resolveNodePath(self.get_node_path(node)), node)
+            # Tk fires TreeviewOpen before setting the item open.
+            self.tree.item(node, open=True)
+            self.resizeTreeColumn()
 
     # lazy unloading counterpart, for saving memory on large notebooks
     def lazyUnloadNodes(self, event):
@@ -2867,6 +2869,7 @@ class RTFWindow:
         # do the children so dropdown is still there
         for child in self.tree.get_children(node):
             self.tree.delete(*self.tree.get_children(child)) # clear tree from unloading node
+        self.resizeTreeColumn()
 
     # go through the entire tree, finding the longest element in it
     # only recurse in "open" entries of the treeview, which will also save performance
@@ -2888,12 +2891,12 @@ class RTFWindow:
     def treeOpenClose(self, event):
         if event is not None and event.widget is not self.tree.widget:
             return None
-        self.selected_node = self.tree.selection()[0] if len(self.tree.selection()) != 0 else ''
-        biggest_node_width = self.visit_whole_tree('')
-        # set the treeview tree column to the width of the biggest entry
-        # do not stretch so the tree is forced to expand the column outside its maximum width of the frame
-        # which gives a horizontal scrollbar
-        self.tree.column('#0', width=biggest_node_width if biggest_node_width > 45 else 45, stretch=False)
+        selection = self.tree.selection()
+        self.selected_node = selection[0] if selection else ''
+        self.resizeTreeColumn()
+
+    def resizeTreeColumn(self):
+        self.tree.column('#0', width=max(45, self.visit_whole_tree('')), stretch=False)
 
     def defaultTextStyle(self):
         return {
