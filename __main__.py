@@ -7589,6 +7589,6 @@ class RTFWindow:
         self.treeOpenClose(None)
 
 if __name__ == '__main__':
-    dev_version_number = 1.16
+    dev_version_number = 1.17
     print(f"SuperText Version {dev_version_number}")
     RTFWindow()
