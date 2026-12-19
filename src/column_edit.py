@@ -35,7 +35,10 @@ class ColumnEditor:
             self.after_id = None
         for sequence, command in self.commands.items():
             self.root.unbind_class(self.binding, sequence)
-            self.root.deletecommand(command)
+            # Tkinter 3.15 removes the callback during unbind_class.
+            # Older versions leave it registered on the root interpreter.
+            if self.root.tk.call('info', 'commands', command):
+                self.root.deletecommand(command)
         self.commands.clear()
 
     def clear(self):

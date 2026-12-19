@@ -229,7 +229,11 @@ class EditorAuditTests(unittest.TestCase):
         for _ in range(5):
             tab = app.createDocumentTab()
             refs.append(weakref.ref(tab.text.columns))
+            commands = tuple(tab.text.columns.commands.values())
             app.closeDocument(tab.tab_id, force=True)
+            self.assertFalse(tab.text.winfo_exists())
+            for command in commands:
+                self.assertFalse(app.window.tk.call('info', 'commands', command))
             del tab
         app.window.update()
         gc.collect()
