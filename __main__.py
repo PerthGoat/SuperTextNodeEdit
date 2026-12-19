@@ -7550,6 +7550,6 @@ class RTFWindow:
             self.resizeTreeColumn()
 
 if __name__ == '__main__':
-    dev_version_number = 1.17
+    dev_version_number = 1.18
     print(f"SuperText Version {dev_version_number}")
     RTFWindow()
