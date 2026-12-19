@@ -103,9 +103,15 @@ wrappers and the responsive `FormattingRibbon`.
   encodes special or reserved components with `~st~` and percent escapes.
   Display decoded labels but use `nodeDiskName`, `get_node_path` and the
   tree item's stored value for disk operations.
-- `noteNamesOnDisk` discovers RTFs. `populateNodeTree` loads two levels for
-  disclosure arrows. `selectNodePath` materializes missing branches for deep
-  links and search hits. Preserve expansion, focus and selection on refresh.
+- `noteNamesOnDisk` scans files only. Read `tree.item(node, 'values')` in
+  `nodeDiskName`, since the full item converts numeric names such as `001`
+  to integers. `populateNodeTree` loads two levels for disclosure arrows.
+  `selectNodePath` materializes missing branches for links and search hits.
+  Recheck a missing name on disk before replacing its siblings or a stale
+  selection can collapse unrelated branches after a rename.
+- `onTreeSelectionChanged` only updates selection. Call `resizeTreeColumn`
+  on structural changes, including programmatic expansion. Measuring every
+  visible row during ordinary selection slows navigation on large trees.
 - `openNotebook` checks access, syncs attachments and offers save/discard/cancel
   before resetting views. `chooseDefaultNotebook` separately persists the
   startup path. `setActiveNotebook` switches search, archive and preferences.
@@ -114,16 +120,21 @@ wrappers and the responsive `FormattingRibbon`.
   `[note_order]` maps slash-separated parents to ordered disk names. New
   siblings follow in casefolded order. `[document_wrapping]` stores per-note
   booleans shared by open copies. `[symbol_picker]` keeps 12 recent symbols.
-  `writeConfig` replaces the INI via a temporary file.
+  `writeConfig` uses `atomic_write`. `saveNotebookPreference` restores the
+  previous INI value on failure so later writes cannot commit a failed
+  sibling reorder or wrap toggle.
 - Rename and move share `renameFileAndDir`. Check both destinations and
   descendants, then follow `remapOpenDocumentPaths`, wrap preferences,
-  `remapNodeOrdering` and focused tree roots. The two filesystem moves are
-  separate operations. `duplicateNode` copies the on-disk subtree.
+  `remapNodeOrdering` and focused tree roots. `src/helperfunctions.move_note`
+  uses two same-filesystem renames for rename, move, archive and restore.
+  A failed folder rename attempts to roll the RTF back. Update open paths
+  only after both succeed. `duplicateNode` copies the on-disk subtree.
   `deleteNode` removes both parts after confirmation and force-closes affected
   editors. Archiving gives affected editors normal save prompts first.
 - `src/archive_store.py` writes the complete subtree to a versioned ZIP in
   `.supertext-archive/`, verifies it and stages removal. Preserve descendant
-  ordering for restore. Restore rejects either existing destination, checks
+  ordering for restore. Abort on unreadable directories. A failed archive
+  rollback retains the staged file and verified ZIP. Restore rejects either existing destination, checks
   member paths in staging and removes the ZIP after moving both parts back.
 
 ## RTF and saving
@@ -161,6 +172,10 @@ wrappers and the responsive `FormattingRibbon`.
   `src/ascii_boxes.py` anchors a separate editable text widget and schedules
   margin layout. `supertextlink` stores hex type and target with a visible
   `supertextdisplay` group.
+- `showInsertHyperlinkDialog` scans paths once on the first node choice.
+  Use widget-owned radio commands here. A StringVar trace capturing its
+  own variable kept dialogs and their path lists alive after close. Keep
+  selection colors above foreground, highlight and link tags.
 - `Attachment.rtf_data` keeps small payloads inline as `supertextdata`. Full
   note serialization can migrate lazy inline data at **1 MiB or larger** to
   `<note>/.attachments/<sha256>.bin` via `supertextfileref`. References resolve
@@ -181,8 +196,10 @@ wrappers and the responsive `FormattingRibbon`.
   including unsaved edits and box text. Find highlights are transient.
 - `src/search_index.py` searches saved RTF. `NoteSearchIndex.refresh` tracks
   relative file paths, mtime_ns and size in rebuildable
-  `.supertext-search.sqlite3`. Unreadable notes are indexed as empty until
-  the signature changes. If text extraction changes, rebuild the cache for
+  `.supertext-search.sqlite3`. A read error leaves the signature pending for
+  retry. Malformed RTF is indexed as empty until its signature changes.
+  `iter_note_files` also supplies the link picker and skips archive and
+  attachment storage. If text extraction changes, rebuild the cache for
   testing because existing signatures can still match.
 - Hashed casefolded 1–3 character grams select candidates. Re-read each
   candidate through `rtf_to_plain_text` and apply the limit **after** exact
@@ -216,17 +233,17 @@ wrappers and the responsive `FormattingRibbon`.
 
 ## Last verified on Windows · 2026-12-19
 
-Full discovery on Windows with the command above. The column callback fix
-cleared the Python 3.15 failures, including image, layout and notebook tests,
-without changes to those features.
+Full discovery passed all 231 tests on Python 3.13.9, Tk 8.6.15 and
+Pillow 13.0.0. Used a temporary Python copy with its matching cached Tcl/Tk
+package because the VM's installed Tk DLLs failed to load. The five helper
+tests also passed with `-O`. Compileall passed. Pyright 1.1.414 with
+`--pythonpath` pointing at that interpreter reported zero errors and warnings
+for the default, 3.10 and 3.15 targets.
 
-| Python | Tk | Pillow | Result |
-| --- | --- | --- | --- |
-| 3.13.17 | 8.6.15 | 11.2.1 | All 221 passed |
-| 3.14.11 | 9.0.5 | 12.3.0 | All 221 passed |
-| 3.15.3 (local `python`) | 9.0.5 | 13.0.0 | All 221 passed |
-
-Python 3.10, 3.11 and 3.12 also passed the two focused checks
-`unittests.test_audit_features.EditorAuditTests.test_closed_tabs_release_column_editor_callbacks`
-and `unittests.test_visual_smoke.TestVisualSmoke.test_main_window_layout_contract`.
-Pyright was unavailable. Packaging and native macOS/Linux behavior were not tested.
+Desktop checks used a disposable notebook. Verified distinct `001` and `1`
+notes, a note named `Results.rtf`, expansion through a sibling rename,
+URL/file/node link modes, saved and reloaded navigation, selected link
+contrast, wrap toggle and archive/restore. A 12-dialog stress check
+retained zero closed hyperlink dialogs. Earlier 221-test builds passed on
+Tk 9 with Python 3.14 and 3.15. Packaging and native macOS/Linux behavior
+were not tested in this audit.

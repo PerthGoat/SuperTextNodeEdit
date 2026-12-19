@@ -17,7 +17,6 @@ import io
 import html
 import json
 import os
-import glob
 import hashlib
 import shutil
 import struct
@@ -59,7 +58,7 @@ from src.archive_store import (
 from src.os_specific import Clipboard
 
 # for helper functions
-from src.helperfunctions import *
+from src.helperfunctions import RenamePathToPath, decode_filename, encode_filename, move_note
 
 BASE_CONFIG_CONST : str = r'''; config file for rtf tree program
 [constants]
@@ -451,7 +450,7 @@ class RTFWindow:
         tree.bind(f'<{self.alternate_modifier}-Down>', self.moveSelectedNodeDown, add='+')
         for key in ('Up', 'Down', 'Left', 'Right'):
             tree.bind(f'<KeyRelease-{key}>', self.previewSelectedNodeFromKeyboard, add='+')
-        tree.bind('<<TreeviewSelect>>', self.treeOpenClose)
+        tree.bind('<<TreeviewSelect>>', self.onTreeSelectionChanged)
         tree.bind('<<TreeviewOpen>>', self.lazyloadNodes)
         tree.bind('<<TreeviewClose>>', self.lazyUnloadNodes)
 
@@ -495,7 +494,7 @@ class RTFWindow:
         self.tree_tabs.select(view.pane)
         if view.needs_refresh:
             self.refreshCurrentTree()
-        self.treeOpenClose(None)
+        self.onTreeSelectionChanged()
         document = self.open_documents.get(view.note_tabs.select())
         self.activateDocument(document, select_tab=False)
 
@@ -1690,21 +1689,23 @@ class RTFWindow:
         """Set wrapping for one document without changing its edit state."""
         if document is None:
             return None
-        document.wrap_text = bool(enabled)
-        for copy in self.open_documents.values():
-            if document.path and self.normalizedDocumentPath(copy.path) == self.normalizedDocumentPath(document.path):
-                copy.wrap_text = document.wrap_text
-                copy.text.set_wrap(document.wrap_text)
-        document.text.set_wrap(document.wrap_text)
+        enabled = bool(enabled)
         if document.path:
-            section = 'document_wrapping'
-            if not self.config_dict.has_section(section):
-                self.config_dict.add_section(section)
-            self.wrap_preferences[self.normalizeNoteOrderPath(document.relative_path)] = document.wrap_text
-            self.config_dict.set(
-                section, self.notebookPreferenceOption('documents'), json.dumps(self.wrap_preferences),
-            )
-            self.saveNoteOrdering()
+            key = self.normalizeNoteOrderPath(document.relative_path)
+            preferences = {**self.wrap_preferences, key: enabled}
+            try:
+                self.saveNotebookPreference('document_wrapping', 'documents', preferences)
+            except OSError as exc:
+                if document is self.active_document:
+                    self.wrap_text_var.set(document.wrap_text)
+                messagebox.showerror('Could not save text wrapping', str(exc), parent=self.window)
+                return document.wrap_text
+            self.wrap_preferences = preferences
+        path = self.normalizedDocumentPath(document.path)
+        for copy in self.open_documents.values():
+            if copy is document or (path and self.normalizedDocumentPath(copy.path) == path):
+                copy.wrap_text = enabled
+                copy.text.set_wrap(enabled)
         if document is self.active_document:
             self.wrap_text_var.set(document.wrap_text)
             self.scheduleCenteredTextLayoutRefresh()
@@ -2257,6 +2258,12 @@ class RTFWindow:
         )
         return 'break'
 
+    def childNodeNamed(self, parent, name):
+        for child in self.tree.get_children(parent):
+            if self.nodeDiskName(child) == name:
+                return child
+        return ''
+
     def selectNodePath(self, relative_path, open_document=True):
         """Expand lazy tree levels and select a note by its relative path."""
         normalized_path = os.path.normpath(relative_path)
@@ -2271,23 +2278,23 @@ class RTFWindow:
         scope_parent = os.path.dirname(self.active_tree_view.root_path)
         segments = (os.path.relpath(normalized_path, scope_parent) if scope_parent else normalized_path).split(os.sep)
         parent = ''
+        structure_changed = False
         for index, segment in enumerate(segments):
-            children = {
-                self.nodeDiskName(child): child
-                for child in self.tree.get_children(parent)
-            }
-            if segment not in children:
-                if parent:
-                    self.populateNodeTree(self.resolveNodePath(self.get_node_path(parent)), parent)
-                else:
-                    self.populateNodeTree()
-                children = {
-                    self.nodeDiskName(child): child
-                    for child in self.tree.get_children(parent)
-                }
-            if segment not in children:
+            child = self.childNodeNamed(parent, segment)
+            if not child:
+                # A renamed or removed selection may be stale during refresh.
+                # Avoid clearing expanded siblings to look for a missing note.
+                parent_path = self.get_node_path(parent) if parent else scope_parent
+                if segment in self.noteNamesOnDisk(parent_path):
+                    directory = self.resolveNodePath(parent_path) if parent else ''
+                    self.populateNodeTree(directory, parent)
+                    child = self.childNodeNamed(parent, segment)
+                    structure_changed = bool(parent)
+            if not child:
+                if structure_changed:
+                    self.resizeTreeColumn()
                 return None
-            parent = children[segment]
+            parent = child
             if index < len(segments) - 1 and not self.tree.item(parent, 'open'):
                 # Loading the whole ancestor branch gives every node at the
                 # next level its child placeholders, not only the node on the
@@ -2298,14 +2305,16 @@ class RTFWindow:
                     parent,
                 )
                 self.tree.item(parent, open=True)
+                structure_changed = True
 
         # The levels used to locate the note are lazy-loaded above, but the
         # selected note may still only be a placeholder in its parent.  Load
         # its immediate branch as well so opening a search result gives the
         # note a disclosure arrow without expanding it automatically.
-        child_names = self.noteNamesOnDisk(normalized_path)
-        if child_names and not self.tree.get_children(parent):
+        if not self.tree.get_children(parent) and self.noteNamesOnDisk(normalized_path):
             self.populateNodeTree(self.resolveNodePath(normalized_path), parent)
+        if structure_changed:
+            self.resizeTreeColumn()
 
         self.tree.selection_set(parent)
         self.tree.focus(parent)
@@ -2597,7 +2606,6 @@ class RTFWindow:
                 self.removeTreeView(view)
         self.activateMainEditor()
         self.populateNodeTree()
-        self.treeOpenClose(None)
         self.tree.widget.xview_moveto(0)
         self.tree.widget.yview_moveto(0)
         self.updateNotebookTitle()
@@ -2643,49 +2651,41 @@ class RTFWindow:
         for parent_path, names in stored_order.items():
             if not isinstance(parent_path, str) or not isinstance(names, list):
                 continue
-            unique_names = []
-            for name in names:
-                if isinstance(name, str) and name not in unique_names:
-                    unique_names.append(name)
+            unique_names = list(dict.fromkeys(name for name in names if isinstance(name, str)))
             if unique_names:
                 note_order[self.normalizeNoteOrderPath(parent_path)] = unique_names
         return note_order
 
     def saveNoteOrdering(self):
         """Atomically persist note ordering without introducing another file format."""
-        if not self.config_dict.has_section('note_order'):
-            self.config_dict.add_section('note_order')
         stored_order = {
             parent: names
             for parent, names in sorted(self.note_order.items())
             if names
         }
-        self.config_dict.set(
-            'note_order',
-            self.notebookPreferenceOption('parents'),
-            json.dumps(stored_order, ensure_ascii=False, separators=(',', ':')),
-        )
-        self.writeConfig()
+        self.saveNotebookPreference('note_order', 'parents', stored_order)
+
+    def saveNotebookPreference(self, section, option, value):
+        """Leave no failed change in the INI for an unrelated save to commit."""
+        key = self.notebookPreferenceOption(option)
+        if not self.config_dict.has_section(section):
+            self.config_dict.add_section(section)
+        settings = self.config_dict[section]
+        previous = settings.get(key)
+        settings[key] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+        try:
+            self.writeConfig()
+        except OSError:
+            if previous is None:
+                del settings[key]
+            else:
+                settings[key] = previous
+            raise
 
     def writeConfig(self):
-        config_directory = os.path.dirname(self.configFile) or os.curdir
-        descriptor, temporary_path = tempfile.mkstemp(
-            prefix='.supertext-',
-            suffix='.ini',
-            dir=config_directory,
-            text=True,
-        )
-        os.close(descriptor)
-        try:
-            with open(temporary_path, 'w', encoding='utf-8') as config_file:
-                self.config_dict.write(config_file)
-            os.replace(temporary_path, self.configFile)
-        finally:
-            if os.path.exists(temporary_path):
-                try:
-                    os.remove(temporary_path)
-                except OSError:
-                    pass
+        config = io.StringIO(newline=None)
+        self.config_dict.write(config)
+        atomic_write(self.configFile, config.getvalue().encode('utf-8'))
 
     def updateNoteOrdering(self, update):
         """Apply and save an ordering update, rolling memory back on failure."""
@@ -2722,15 +2722,16 @@ class RTFWindow:
         return ordered
 
     def noteNamesOnDisk(self, parent_path):
-        parent_directory = (
-            self.resolveNodePath(parent_path)
-            if parent_path
-            else self._node_root_path()
-        )
-        names = [
-            os.path.splitext(os.path.basename(path))[0]
-            for path in glob.glob(os.path.join(glob.escape(parent_directory), '*.rtf'))
-        ]
+        parent_directory = self.resolveNodePath(parent_path)
+        try:
+            with os.scandir(parent_directory) as entries:
+                names = [
+                    entry.name[:-4] for entry in entries
+                    if len(entry.name) > 4 and os.path.normcase(entry.name).endswith('.rtf')
+                    and entry.is_file()
+                ]
+        except OSError:
+            return []
         return self.orderedNoteNames(parent_path, names)
 
     def setParentNoteOrder(self, parent_path, names):
@@ -2839,16 +2840,6 @@ class RTFWindow:
         return candidate
         
 
-    def getNodePathLength(self, node):
-        if not node:
-            return 0
-        depth = 1
-        parent = self.get_node_parent(node)
-        while parent:
-            depth += 1
-            parent = self.get_node_parent(parent)
-        return self.tkinter_font.measure(self.tree.item(node, 'text')) + depth * 20 + 5
-    
     def lazyloadNodes(self, event):
         if event is not None and event.widget is not self.tree.widget:
             return None
@@ -2871,32 +2862,25 @@ class RTFWindow:
             self.tree.delete(*self.tree.get_children(child)) # clear tree from unloading node
         self.resizeTreeColumn()
 
-    # go through the entire tree, finding the longest element in it
-    # only recurse in "open" entries of the treeview, which will also save performance
-    def visit_whole_tree(self, node):
-        biggest_width = self.getNodePathLength(node)
-        
-        for n in self.tree.get_children(node):
-            if self.tree.item(n, 'open'):
-                biggest_child_width = self.visit_whole_tree(n)
-                if biggest_width < biggest_child_width:
-                    biggest_width = biggest_child_width
-            else:
-                item_width = self.getNodePathLength(n)
-                if biggest_width < item_width:
-                    biggest_width = item_width
-        
-        return biggest_width
-    
-    def treeOpenClose(self, event):
+    def onTreeSelectionChanged(self, event=None):
         if event is not None and event.widget is not self.tree.widget:
-            return None
+            return
         selection = self.tree.selection()
         self.selected_node = selection[0] if selection else ''
-        self.resizeTreeColumn()
 
     def resizeTreeColumn(self):
-        self.tree.column('#0', width=max(45, self.visit_whole_tree('')), stretch=False)
+        """Measure visible labels only when the tree structure changes."""
+        tree = self.tree
+
+        def visible_width(parent, indent):
+            width = 45
+            for node in tree.get_children(parent):
+                width = max(width, indent + self.tkinter_font.measure(tree.item(node, 'text')))
+                if tree.item(node, 'open'):
+                    width = max(width, visible_width(node, indent + 20))
+            return width
+
+        tree.column('#0', width=visible_width('', 25), stretch=False)
 
     def defaultTextStyle(self):
         return {
@@ -2984,7 +2968,7 @@ class RTFWindow:
         if key[7] is not None:
             tag_options["background"] = key[7]
         self.text.tag_configure(tag, **tag_options)
-        if key[7] is not None:
+        if key[2] is not None or key[7] is not None:
             self.text.widget.tag_raise('sel')
 
         return tag
@@ -3869,15 +3853,7 @@ class RTFWindow:
 
     def availableNodePaths(self):
         """Return every note path without depending on lazy tree expansion."""
-        root = self._node_root_path()
-        paths = []
-        for directory, _subdirectories, filenames in os.walk(root):
-            for filename in filenames:
-                if not filename.lower().endswith('.rtf'):
-                    continue
-                full_path = os.path.join(directory, filename)
-                relative_path = os.path.relpath(full_path, root)
-                paths.append(os.path.splitext(relative_path)[0])
+        paths = (os.path.splitext(path)[0] for path, _ in self.search_index.iter_note_files())
         return sorted(paths, key=str.casefold)
 
     def hyperlinkTagAt(self, index):
@@ -3973,6 +3949,7 @@ class RTFWindow:
         }
         self.hyperlink_tags[tag] = link
         self.text.tag_configure(tag, foreground='#0563c1', underline=True)
+        self.text.widget.tag_raise('sel')
         return tag
 
     def applyHyperlinkToRange(self, start, finish, kind, target):
@@ -4038,50 +4015,34 @@ class RTFWindow:
             return 'break' if event is not None else None
 
         start, finish = selected_range
+        source = self.active_document
+        source_path = self.openFile
         existing_tag = self.hyperlinkCoveringRange(start, finish)
         existing_link = self.hyperlink_tags.get(existing_tag, {})
 
-        self.UI_popup = (link_win := tk.Toplevel(self.window))
+        owner = self.text.widget.winfo_toplevel()
+        self.UI_popup = (link_win := tk.Toplevel(owner))
         dialog_title = 'Edit Hyperlink' if existing_tag else 'Insert Hyperlink'
         link_win.title(dialog_title)
         link_win.geometry('520x235')
         link_win.resizable(True, False)
-        link_win.transient(self.window)
+        link_win.transient(owner)
         link_win.wm_protocol('WM_DELETE_WINDOW', self.killUIPopup)
         link_win.grid_columnconfigure(0, weight=1)
 
+        def clear_popup(event):
+            if event.widget is link_win and self.UI_popup is link_win:
+                self.UI_popup = None
+
+        link_win.bind('<Destroy>', clear_popup)
         kind_var = tk.StringVar(value=existing_link.get('kind', 'url'))
         target_var = tk.StringVar(value=existing_link.get('target', ''))
-        node_paths = self.availableNodePaths()
-        display_node_paths = [
-            path.replace(os.sep, '/')
-            for path in node_paths
-        ]
+        display_node_paths = None
         if kind_var.get() == 'node' and target_var.get():
             target_var.set(target_var.get().replace(os.sep, '/'))
 
         type_frame = ttk.LabelFrame(link_win, text='Link to', padding=8)
         type_frame.grid(row=0, column=0, sticky='ew', padx=12, pady=(12, 6))
-        for column in range(3):
-            type_frame.grid_columnconfigure(column, weight=1)
-        ttk.Radiobutton(
-            type_frame,
-            text='Notebook node',
-            variable=kind_var,
-            value='node',
-        ).grid(row=0, column=0, sticky='w')
-        ttk.Radiobutton(
-            type_frame,
-            text='Website or other URL',
-            variable=kind_var,
-            value='url',
-        ).grid(row=0, column=1, sticky='w')
-        ttk.Radiobutton(
-            type_frame,
-            text='File URL',
-            variable=kind_var,
-            value='file',
-        ).grid(row=0, column=2, sticky='w')
 
         target_frame = ttk.Frame(link_win, padding=(12, 6))
         target_frame.grid(row=1, column=0, sticky='ew')
@@ -4094,7 +4055,6 @@ class RTFWindow:
         )
         node_combo = ttk.Combobox(
             target_frame,
-            values=display_node_paths,
             textvariable=target_var,
             state='readonly',
         )
@@ -4115,11 +4075,15 @@ class RTFWindow:
 
         browse_button.configure(command=browse_for_file)
 
-        def show_target_control(*_args):
+        def show_target_control():
+            nonlocal display_node_paths
             node_combo.grid_forget()
             target_entry.grid_forget()
             browse_button.grid_forget()
             if kind_var.get() == 'node':
+                if display_node_paths is None:
+                    display_node_paths = [path.replace(os.sep, '/') for path in self.availableNodePaths()]
+                    node_combo.configure(values=display_node_paths)
                 node_combo.grid(row=0, column=1, sticky='ew')
                 hint_var.set('Choose a note in this notebook.')
                 if target_var.get() not in display_node_paths:
@@ -4133,13 +4097,24 @@ class RTFWindow:
                     hint_var.set('Examples: https://example.com, mailto:name@example.com')
                 target_entry.focus_set()
 
-        kind_var.trace_add('write', show_target_control)
+        # Widget commands are released with the dialog. A variable trace here
+        # retained the entire dialog and its notebook path list after closing.
+        kinds = (('node', 'Notebook node'), ('url', 'Website or other URL'), ('file', 'File URL'))
+        for column, (kind, label) in enumerate(kinds):
+            type_frame.grid_columnconfigure(column, weight=1)
+            ttk.Radiobutton(
+                type_frame, text=label, variable=kind_var, value=kind, command=show_target_control,
+            ).grid(row=0, column=column, sticky='w')
         show_target_control()
 
         button_frame = ttk.Frame(link_win, padding=12)
         button_frame.grid(row=3, column=0, sticky='e')
 
         def apply_link():
+            if source is not self.active_document or source_path != self.openFile:
+                messagebox.showerror('Note changed', 'Select the text again in the original note.', parent=link_win)
+                self.killUIPopup()
+                return 'break'
             target = target_var.get().strip()
             if not target:
                 messagebox.showerror(
@@ -5773,14 +5748,17 @@ class RTFWindow:
 
     def syncOpenedAttachments(self):
         for document in list(self.open_documents.values()):
+            if document.embedded_images or document.tkinter_imagelist:
+                live_images = set(document.text.image_names())
+                for name in document.embedded_images.keys() - live_images:
+                    document.embedded_images.pop(name)
+                document.tkinter_imagelist[:] = [image for image in document.tkinter_imagelist
+                                                 if str(image) in live_images]
+            if not document.embedded_files:
+                continue
             live_windows = set(document.text.widget.window_names())
-            for name in set(document.embedded_files) - live_windows:
+            for name in document.embedded_files.keys() - live_windows:
                 document.embedded_files.pop(name)['widget'].destroy()
-            live_images = set(document.text.image_names())
-            for name in set(document.embedded_images) - live_images:
-                document.embedded_images.pop(name)
-            document.tkinter_imagelist[:] = [image for image in document.tkinter_imagelist
-                                             if str(image) in live_images]
             for attachment in document.embedded_files.values():
                 path = attachment.get('opened_path')
                 if not path:
@@ -7020,6 +6998,7 @@ class RTFWindow:
             values=('',),
         )
         self.persistSiblingOrder(sel)
+        self.resizeTreeColumn()
         self.invalidateOtherTrees()
         return new_node
 
@@ -7144,50 +7123,30 @@ class RTFWindow:
     
     def renameFileAndDir(self, node, old_path, new_path):
         try:
-            old_path_withnodedir = self.resolveNodePath(old_path)
-            new_path_withnodedir = self.resolveNodePath(new_path)
-            newpath = RenamePathToPath(old_path_withnodedir, new_path_withnodedir)
-            if os.path.exists(newpath) or os.path.exists(newpath + '.rtf'):
-                raise ValueError('A node with that name already exists')
+            source = self.resolveNodePath(old_path)
+            destination = RenamePathToPath(source, self.resolveNodePath(new_path))
         except (AssertionError, ValueError) as e:
             messagebox.showerror('Error Renaming Node', str(e) or 'Error Renaming Node')
             return None
 
-        old_normalized = self.normalizeNoteOrderPath(old_path)
-        requested_new_normalized = self.normalizeNoteOrderPath(
-            os.path.relpath(newpath, self._node_root_path())
-        )
-        old_parent_path = old_normalized.rsplit('/', 1)[0] if '/' in old_normalized else ''
-        requested_new_parent = (
-            requested_new_normalized.rsplit('/', 1)[0]
-            if '/' in requested_new_normalized
-            else ''
-        )
-        old_sibling_names = self.noteNamesOnDisk(old_parent_path)
-        new_sibling_names = (
-            old_sibling_names
-            if old_parent_path == requested_new_parent
-            else self.noteNamesOnDisk(requested_new_parent)
-        )
+        relative_newpath = os.path.relpath(destination, self._node_root_path())
+        old_parent = os.path.dirname(os.path.normpath(old_path))
+        new_parent = os.path.dirname(relative_newpath)
+        old_siblings = self.noteNamesOnDisk(old_parent)
+        new_siblings = old_siblings if old_parent == new_parent else self.noteNamesOnDisk(new_parent)
+        try:
+            move_note(source, destination)
+        except OSError as exc:
+            messagebox.showerror('Error Renaming Node', str(exc), parent=self.window)
+            return None
+        self.remapOpenDocumentPaths(source, destination)
+        self.remapNodeOrdering(old_path, relative_newpath, old_siblings, new_siblings)
 
-        shutil.move(old_path_withnodedir, newpath)
-        shutil.move(old_path_withnodedir + '.rtf', newpath + '.rtf')
-        self.remapOpenDocumentPaths(old_path_withnodedir, newpath)
-        
-        relative_newpath = os.path.relpath(newpath, self._node_root_path())
-
-        self.remapNodeOrdering(
-            old_path,
-            relative_newpath,
-            old_sibling_names,
-            new_sibling_names,
-        )
-
-        old_root = self.normalizedDocumentPath(old_path_withnodedir)
+        old_root = self.normalizedDocumentPath(source)
         for view in self.tree_views.values():
             root = self.resolveNodePath(view.root_path)
             if view.root_path and os.path.commonpath([self.normalizedDocumentPath(root), old_root]) == old_root:
-                suffix = os.path.relpath(root, old_path_withnodedir)
+                suffix = os.path.relpath(root, source)
                 view.root_path = os.path.normpath(os.path.join(relative_newpath, suffix))
                 self.tree_tabs.tab(view.pane, text=self.treeViewTitle(view))
         self.refreshNodeTrees()
@@ -7494,9 +7453,8 @@ class RTFWindow:
         path = os.path.relpath(file, scope_parent) if scope_parent else file
         parent = ''
         for segment in path.split(os.sep):
-            children = {self.nodeDiskName(node): node for node in self.tree.get_children(parent)}
-            parent = children.get(segment)
-            if parent is None:
+            parent = self.childNodeNamed(parent, segment)
+            if not parent:
                 return ''
         return parent
     
@@ -7507,9 +7465,9 @@ class RTFWindow:
     
     # get the full file path of the node from the node itself
     def nodeDiskName(self, node):
-        item = self.tree.item(node)
-        values = item.get('values', ())
-        return str(values[0]) if values and values[0] else item['text']
+        # Asking for the full item lets Tkinter coerce names like '001' to 1.
+        values = self.tree.item(node, 'values')
+        return values[0] if values and values[0] else self.tree.item(node, 'text')
 
     def get_node_path(self, node):
         if len(node) == 0:
@@ -7549,6 +7507,8 @@ class RTFWindow:
             self.tree.focus(item=self.selected_node)
         elif not parent:
             self.selected_node = ''
+        if not parent:
+            self.resizeTreeColumn()
 
     def invalidateOtherTrees(self):
         for view in self.tree_views.values():
@@ -7586,7 +7546,8 @@ class RTFWindow:
             if document is not None and document.path:
                 self.selectNodePath(document.relative_path, open_document=False)
         self.active_tree_view.needs_refresh = False
-        self.treeOpenClose(None)
+        if paths:
+            self.resizeTreeColumn()
 
 if __name__ == '__main__':
     dev_version_number = 1.17

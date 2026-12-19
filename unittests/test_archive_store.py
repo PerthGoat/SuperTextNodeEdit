@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 from src.archive_store import ArchiveConflictError, ArchiveError, NoteArchiveStore
@@ -90,6 +91,52 @@ class TestNoteArchiveStore(unittest.TestCase):
             ["parent", os.path.join("parent", "child")],
             sorted(result.note_path for result in results),
         )
+
+    def test_unreadable_subtree_aborts_before_archiving_anything(self):
+        note = self.write_note("parent", "Parent")
+        child = self.write_note(Path("parent") / "child", "Child")
+
+        def failed_walk(path, onerror):
+            yield path, ["child"], ["child.rtf"]
+            onerror(PermissionError("unreadable folder"))
+
+        with mock.patch("os.walk", side_effect=failed_walk), self.assertRaises(ArchiveError):
+            self.store.archive("parent")
+        self.assertTrue(note.exists())
+        self.assertTrue(child.exists())
+        self.assertEqual([], self.store.list_archives())
+
+    def test_locked_restore_rolls_back_and_can_be_retried(self):
+        note = self.write_note("parent", "Parent")
+        record = self.store.archive("parent")
+        rename = os.rename
+
+        def locked_folder(source, destination):
+            if Path(source).is_dir():
+                raise PermissionError("locked")
+            rename(source, destination)
+
+        with mock.patch("os.rename", side_effect=locked_folder), self.assertRaises(ArchiveError):
+            self.store.restore(record.archive_id)
+        self.assertFalse(note.exists())
+        self.assertEqual([record], self.store.list_archives())
+        self.store.restore(record.archive_id)
+        self.assertTrue(note.exists())
+
+    def test_failed_archive_rollback_retains_verified_zip_and_staged_note(self):
+        note = self.write_note("parent", "Parent")
+        rename = os.rename
+
+        def fail_after_first_move(source, destination):
+            if Path(source) != note:
+                raise PermissionError("locked")
+            rename(source, destination)
+
+        with mock.patch("os.rename", side_effect=fail_after_first_move), self.assertRaises(ArchiveError):
+            self.store.archive("parent")
+        record, = self.store.list_archives()
+        self.assertEqual("Parent", self.store.read_note_text(record.archive_id, "parent"))
+        self.assertEqual(1, len(list(Path(self.store.archive_dir).glob(".archive-*/*.rtf"))))
 
     def test_restore_refuses_to_overwrite_an_existing_node(self):
         self.write_note("alpha", "Archived version")

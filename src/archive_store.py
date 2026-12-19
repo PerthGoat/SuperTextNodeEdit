@@ -11,6 +11,7 @@ import tempfile
 import uuid
 import zipfile
 
+from src.helperfunctions import move_note
 from src.search_index import matching_snippet, rtf_to_plain_text
 
 
@@ -59,6 +60,7 @@ class NoteArchiveStore:
             or os.path.isabs(normalized)
             or normalized == os.pardir
             or normalized.startswith(os.pardir + os.sep)
+            or normalized.split(os.sep, 1)[0].casefold() == self.ARCHIVE_DIRNAME
         ):
             raise ArchiveError("The archive path must identify a note in this notebook.")
 
@@ -95,8 +97,11 @@ class NoteArchiveStore:
 
         if not isinstance(manifest, dict) or manifest.get("format_version") != self.FORMAT_VERSION:
             raise ArchiveError("This archive uses an unsupported format version.")
-        required = {"archive_id", "original_path", "archived_at", "note_paths"}
-        if not required.issubset(manifest) or not isinstance(manifest["note_paths"], list):
+        for field in ("archive_id", "original_path", "archived_at"):
+            if not isinstance(manifest.get(field), str) or not manifest[field]:
+                raise ArchiveError("The archive manifest is incomplete.")
+        paths = manifest.get("note_paths")
+        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
             raise ArchiveError("The archive manifest is incomplete.")
         return manifest
 
@@ -124,7 +129,11 @@ class NoteArchiveStore:
 
         members = [note_path]
         directories = []
-        for directory, subdirectories, filenames in os.walk(node_path):
+        def fail_scan(exc):
+            # A skipped subtree would be lost when removing the active copy.
+            raise ArchiveError(f"Could not read the complete subtree: {exc}") from exc
+
+        for directory, _, filenames in os.walk(node_path, onerror=fail_scan):
             directories.append(directory)
             members.extend(os.path.join(directory, name) for name in filenames)
 
@@ -176,25 +185,17 @@ class NoteArchiveStore:
             raise ArchiveError("Could not create the compressed archive.") from exc
 
         staging_dir = tempfile.mkdtemp(prefix=".archive-", dir=self.archive_dir)
-        moved = []
+        staged_node = os.path.join(staging_dir, "node")
         try:
-            staged_note = os.path.join(staging_dir, "note.rtf")
-            staged_folder = os.path.join(staging_dir, "node")
-            shutil.move(note_path, staged_note)
-            moved.append((staged_note, note_path))
-            shutil.move(node_path, staged_folder)
-            moved.append((staged_folder, node_path))
-        except Exception as exc:
-            for staged_path, original_path in reversed(moved):
-                if os.path.exists(staged_path) and not os.path.exists(original_path):
-                    shutil.move(staged_path, original_path)
-            try:
-                os.remove(final_path)
-            except OSError:
-                pass
-            raise ArchiveError("Could not move the note into the archive.") from exc
-        finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            move_note(node_path, staged_node)
+        except OSError as exc:
+            if os.path.lexists(staged_node + ".rtf"):
+                # Rollback failed. Retain both the staged file and verified ZIP.
+                raise ArchiveError(f"Could not restore the active note. {exc}") from exc
+            os.rmdir(staging_dir)
+            os.remove(final_path)
+            raise ArchiveError(f"Could not move the note into the archive. {exc}") from exc
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
         return self._record(final_path, manifest)
 
@@ -304,7 +305,7 @@ class NoteArchiveStore:
             self._local_path(manifest["original_path"])
         )
         note_path = node_path + ".rtf"
-        if os.path.exists(node_path) or os.path.exists(note_path):
+        if os.path.lexists(node_path) or os.path.lexists(note_path):
             raise ArchiveConflictError(
                 f'A note already exists at "{relative_path}". Move or rename it before restoring.'
             )
@@ -324,22 +325,8 @@ class NoteArchiveStore:
                         shutil.copyfileobj(source, output)
 
             staged_node = os.path.join(staging_dir, relative_path)
-            staged_note = staged_node + ".rtf"
-            if not os.path.isdir(staged_node) or not os.path.isfile(staged_note):
-                raise ArchiveError("The archive is missing its root note or folder.")
-
             os.makedirs(os.path.dirname(node_path), exist_ok=True)
-            moved = []
-            try:
-                shutil.move(staged_note, note_path)
-                moved.append((note_path, staged_note))
-                shutil.move(staged_node, node_path)
-                moved.append((node_path, staged_node))
-            except Exception:
-                for restored_path, staged_path in reversed(moved):
-                    if os.path.exists(restored_path) and not os.path.exists(staged_path):
-                        shutil.move(restored_path, staged_path)
-                raise
+            move_note(staged_node, node_path)
             os.remove(archive_path)
         except ArchiveError:
             raise

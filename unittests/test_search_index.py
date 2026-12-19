@@ -113,6 +113,15 @@ class TestNoteSearchIndex(unittest.TestCase):
         self.assertEqual(["alpha"], [result.path for result in results])
         self.assertEqual(1, read_mock.call_count)
 
+    def test_temporarily_locked_note_is_retried_without_another_edit(self):
+        path = self.write_note('locked.rtf', 'Searchable text')
+        with mock.patch.object(self.index, '_read_rtf', side_effect=PermissionError('locked')):
+            self.assertFalse(self.index.update_file(path))
+            self.assertEqual({'updated': 0, 'removed': 0}, self.index.refresh())
+        stats, results = self.index.refresh_and_search('searchable')
+        self.assertEqual(1, stats['updated'])
+        self.assertEqual(['locked'], [result.path for result in results])
+
     def test_limit_applies_to_verified_matches_after_false_positives(self):
         # Populate the cache directly to avoid creating 1,001 files.
         paths = [f'{i:04d}.rtf' for i in range(1001)]

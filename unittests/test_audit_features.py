@@ -1,6 +1,8 @@
 """Regression coverage for storage, editor features, and resource lifetimes."""
+import configparser
 import gc
 import json
+import os
 from pathlib import Path
 import random
 from types import SimpleNamespace
@@ -239,6 +241,105 @@ class EditorAuditTests(unittest.TestCase):
         gc.collect()
         self.assertTrue(all(ref() is None for ref in refs))
 
+    def test_link_dialog_releases_widgets_and_only_walks_on_node_choice(self):
+        self.open_note()
+        app = self.window
+        app.text.tag_add('sel', '1.0', '1.5')
+        refs = []
+        with mock.patch.object(app, 'availableNodePaths', return_value=['alpha']) as paths:
+            for _ in range(4):
+                dialog = app.showInsertHyperlinkDialog()
+                refs.append(weakref.ref(dialog))
+                app.killUIPopup()
+                del dialog
+            paths.assert_not_called()
+            dialog = app.showInsertHyperlinkDialog()
+            buttons = {button.cget('value'): button for frame in dialog.winfo_children()
+                       for button in frame.winfo_children() if button.winfo_class() == 'TRadiobutton'}
+            for kind in ('node', 'url', 'node'):
+                buttons[kind].invoke()
+            paths.assert_called_once()
+            dialog.destroy()
+        self.assertIsNone(app.UI_popup)
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in refs))
+
+    def test_leading_zero_name_opens_the_correct_file_and_keeps_distinct_order(self):
+        self.write_node('1', 'Other note')
+        document = self.open_note('001', 'Leading zeros')
+        self.assertEqual('001', document.relative_path)
+        self.assertEqual('Leading zeros', document.text.get('1.0', 'end-1c'))
+        self.window.moveSelectedNodeDown()
+        self.assertEqual(['1', '001'], self.window.loadNoteOrdering()[''])
+        document.text.insert('end-1c', ' edited')
+        self.assertTrue(self.window.writeCurrentDocument(False))
+        self.assertEqual('Other note', rtf_to_plain_text((self.node_dir / '1.rtf').read_text()))
+
+    def test_selection_does_not_remeasure_tree_and_only_files_become_nodes(self):
+        app = self.window
+        self.write_node('short', 'Text')
+        (self.node_dir / 'report.rtf').mkdir()
+        (self.node_dir / 'report.rtf.rtf').write_text(app.RTF_HEADER + 'Report}')
+        app.populateNodeTree()
+        app.window.update()
+        self.assertEqual(['report.rtf', 'short'], app.noteNamesOnDisk(''))
+        with mock.patch.object(app, 'resizeTreeColumn') as resize:
+            for node in app.tree.get_children():
+                app.tree.selection_set(node)
+                app.window.update()
+                self.assertEqual(node, app.selected_node)
+            resize.assert_not_called()
+
+    def test_failed_folder_rename_rolls_back_file_and_open_document(self):
+        document = self.open_note()
+        child = self.write_node(Path('alpha') / 'child', 'Nested')
+        original = Path(document.path)
+        rename = os.rename
+
+        def locked_folder(source, destination):
+            if Path(source).is_dir():
+                raise PermissionError('folder locked')
+            rename(source, destination)
+
+        with mock.patch('os.rename', side_effect=locked_folder), \
+                mock.patch.object(fixtures.app.messagebox, 'showerror') as error:
+            self.window.renameFileAndDir(self.window.selected_node, 'alpha', 'renamed')
+        error.assert_called_once()
+        self.assertTrue(child.is_file())
+        self.assertTrue(original.is_file())
+        self.assertFalse((self.node_dir / 'renamed.rtf').exists())
+        self.assertEqual(original, Path(document.path))
+        self.assertEqual('alpha', self.window.get_node_path(self.window.selected_node))
+
+    def test_rename_keeps_unrelated_branches_expanded(self):
+        self.write_node('001', 'Notes')
+        self.write_node(Path('001') / 'child', 'Detail')
+        app = self.window
+        self.open_note('1', 'Different note')
+        app.selectNodePath(os.path.join('001', 'child'), open_document=False)
+        app.selectNodePath('1', open_document=False)
+        app.renameFileAndDir(app.selected_node, '1', 'Survey 1')
+        self.assertTrue(app.tree.item(app.find_self('001'), 'open'))
+        self.assertEqual('Survey 1', app.get_node_path(app.selected_node))
+
+    def test_failed_preference_writes_do_not_leak_into_next_config_save(self):
+        self.write_node('beta', 'Beta')
+        document = self.open_note()
+        app = self.window
+        with mock.patch.object(app, 'writeConfig', side_effect=OSError('disk full')), \
+                mock.patch.object(fixtures.app.messagebox, 'showerror') as error:
+            app.moveSelectedNodeDown()
+            app.setDocumentTextWrapping(document, False)
+        self.assertEqual(2, error.call_count)
+        self.assertTrue(document.wrap_text)
+        self.assertTrue(app.wrap_text_var.get())
+        self.assertEqual({}, app.loadNoteOrdering())
+        app.rememberSpecialCharacter('!')
+        config = configparser.ConfigParser(interpolation=None)
+        config.read(app.configFile, encoding='utf-8')
+        self.assertFalse(config.has_option('note_order', 'parents'))
+        self.assertFalse(config.has_option('document_wrapping', 'documents'))
+
     def test_replacing_links_does_not_accumulate_tcl_commands(self):
         self.open_note()
         app = self.window
@@ -246,6 +347,9 @@ class EditorAuditTests(unittest.TestCase):
         before = set(app.window.tk.call('info', 'commands'))
         for i in range(20):
             app.applyHyperlinkToRange('1.0', '1.5', 'node', f'target{i}')
+        app.text.tag_add('sel', '1.0', '1.5')
+        tags = app.text.tag_names('1.0')
+        self.assertGreater(tags.index('sel'), tags.index(app.hyperlinkTagAt('1.0')))
         app.removeHyperlinksFromRange('1.0', '1.5')
         self.assertFalse(set(app.window.tk.call('info', 'commands')) - before)
 

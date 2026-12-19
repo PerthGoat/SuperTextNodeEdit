@@ -10,6 +10,7 @@ def encode_filename(name):
     # Prefix only encoded names so legacy percent sequences are unambiguous.
     if (re.fullmatch(r'[A-Za-z0-9 _.-]+', name or '')
             and not name.endswith((' ', '.')) and name not in ('.', '..')
+            and name.casefold() not in ('.attachments', '.supertext-archive')
             and not re.match(r'(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', name)):
         return name
     encoded = '~st~' + quote(name, safe='')
@@ -25,30 +26,34 @@ def decode_filename(name):
     return name
 
 def RenamePathToPath(src, dst):
-    normalize_src : str = os.path.normpath(src)
-    normalize_dst : str = os.path.normpath(dst)
-    
-    # basic exist checks
-    assert os.path.exists(normalize_src)
+    """Keep the existing exception contract even with Python optimizations."""
+    source = os.path.normcase(os.path.abspath(src))
+    destination = os.path.normcase(os.path.abspath(dst))
+    if not os.path.exists(src) or not os.path.isdir(os.path.dirname(os.path.abspath(dst))):
+        raise AssertionError('The source or destination folder is missing')
+    if os.path.commonpath([source, destination]) == source:
+        raise AssertionError('A node cannot be moved inside itself')
+    return os.path.normpath(dst)
 
-    dst_parent = os.path.dirname(normalize_dst)
-    assert os.path.exists(dst_parent)
 
-    # now check if src path is being renamed to a lower level of itself
+def move_note(source: str, destination: str) -> None:
+    """Move a note and its companion folder together within a notebook."""
+    old_file, new_file = source + '.rtf', destination + '.rtf'
+    if not os.path.isfile(old_file) or not os.path.isdir(source):
+        raise FileNotFoundError(f'Missing note or companion folder for {source}')
+    if os.path.lexists(destination) or os.path.lexists(new_file):
+        raise FileExistsError(f'A node already exists at {destination}')
 
-    path_elements_src = normalize_src.split(os.path.sep)
-    path_elements_dst = normalize_dst.split(os.path.sep)
-
-    while len(path_elements_src) > 0 and len(path_elements_dst) > 0:
-        curfold_src = path_elements_src[0]
-        curfold_dst = path_elements_dst[0]
-        
-        if curfold_src == curfold_dst:
-            path_elements_src = path_elements_src[1:]
-            path_elements_dst = path_elements_dst[1:]
-        else:
-            break
-
-    assert len(path_elements_src) != 0
-
-    return normalize_dst
+    # A rename fails cleanly on a locked folder. Falling back to a recursive
+    # copy here can leave a partial subtree at the destination.
+    os.rename(old_file, new_file)
+    try:
+        os.rename(source, destination)
+    except OSError as exc:
+        try:
+            if os.path.lexists(old_file):
+                raise FileExistsError(old_file)
+            os.rename(new_file, old_file)
+        except OSError as rollback:
+            raise OSError(f'{exc}. Could not move {new_file} back to {old_file}: {rollback}') from rollback
+        raise

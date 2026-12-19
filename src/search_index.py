@@ -159,16 +159,16 @@ class NoteSearchIndex:
             raise
         return connection
 
-    def _iter_note_files(self):
-        for directory, _subdirectories, filenames in os.walk(self.node_root):
-            if os.path.normcase(directory) == os.path.normcase(self.node_root):
-                _subdirectories[:] = [
-                    name
-                    for name in _subdirectories
-                    if name != self.ARCHIVE_DIRNAME
-                ]
+    def iter_note_files(self):
+        """Yield active notebook files for search and the node link picker."""
+        for directory, subdirectories, filenames in os.walk(self.node_root):
+            subdirectories[:] = [
+                name for name in subdirectories
+                if name.casefold() != '.attachments'
+                and not (directory == self.node_root and name.casefold() == self.ARCHIVE_DIRNAME)
+            ]
             for filename in filenames:
-                if filename.lower().endswith(".rtf"):
+                if len(filename) > 4 and filename.lower().endswith(".rtf"):
                     full_path = os.path.join(directory, filename)
                     relative_path = os.path.relpath(full_path, self.node_root)
                     yield relative_path, full_path
@@ -185,9 +185,11 @@ class NoteSearchIndex:
     def _replace_file(self, connection, relative_path, full_path, stat):
         try:
             plain_text = rtf_to_plain_text(self._read_rtf(full_path))
-        except (OSError, ValueError):
-            # Malformed/temporarily unreadable notes are recorded so every
-            # search does not repeatedly retry them. A file change retries it.
+        except OSError:
+            # A sharing violation can clear without a signature change.
+            return False
+        except ValueError:
+            # Malformed RTF can wait until the note changes.
             plain_text = ""
 
         connection.execute("DELETE FROM files WHERE path = ?", (relative_path,))
@@ -199,6 +201,7 @@ class NoteSearchIndex:
             "INSERT INTO grams(path, gram) VALUES (?, ?)",
             ((relative_path, gram) for gram in _index_grams(plain_text)),
         )
+        return True
 
     def refresh(self):
         """Incrementally bring the cache in sync with the notebook."""
@@ -210,32 +213,24 @@ class NoteSearchIndex:
                         "SELECT path, mtime_ns, size FROM files"
                     )
                 }
-                present = set()
                 updated = 0
 
-                for relative_path, full_path in self._iter_note_files():
-                    present.add(relative_path)
+                for relative_path, full_path in self.iter_note_files():
+                    previous = known.pop(relative_path, None)
                     try:
                         stat = os.stat(full_path)
                     except OSError:
                         continue
                     signature = (stat.st_mtime_ns, stat.st_size)
-                    if known.get(relative_path) == signature:
-                        continue
-                    self._replace_file(
-                        connection,
-                        relative_path,
-                        full_path,
-                        stat,
-                    )
-                    updated += 1
+                    if previous != signature and self._replace_file(connection, relative_path, full_path, stat):
+                        updated += 1
 
-                removed_paths = set(known) - present
+                # Only paths absent from the walk remain in the snapshot.
                 connection.executemany(
                     "DELETE FROM files WHERE path = ?",
-                    ((path,) for path in removed_paths),
+                    ((path,) for path in known),
                 )
-                return {"updated": updated, "removed": len(removed_paths)}
+                return {"updated": updated, "removed": len(known)}
 
     def update_file(self, full_path):
         """Update one saved note without walking the whole notebook."""
@@ -250,8 +245,7 @@ class NoteSearchIndex:
         relative_path = os.path.relpath(full_path, self.node_root)
         with closing(self._connect()) as connection:
             with connection:
-                self._replace_file(connection, relative_path, full_path, stat)
-        return True
+                return self._replace_file(connection, relative_path, full_path, stat)
 
     def _candidate_paths(self, connection, query: str):
         grams = sorted(_query_grams(query))
